@@ -617,7 +617,10 @@ func (r *PythonResolver) resolveOneCall(
 	}
 
 	// Tier 4: Receiver type inference (`self.repo.load()`, `svc.fetch()`, `client.save()`)
-	recvType, hasRecvType := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, recv, types, localClassesByQName)
+	recvType, hasRecvType, speculativeChain := lookupPythonReceiverType(
+		rc, call.CallerQName, enclosingClass.QName, recv, types,
+		localClassesByName, localClassesByQName, bindings, modScope,
+	)
 	if !hasRecvType && !recvShadowedLocally {
 		recvType, hasRecvType = resolvePythonModuleCallChainType(rc, bindings, call.CallerQName, recv)
 	}
@@ -641,7 +644,7 @@ func (r *PythonResolver) resolveOneCall(
 		if target, viaBase, found := resolvePythonMethodOnHierarchy(rc, targetPkg, typeName, call.CalleeName, localClassesByName, bindings, modScope); found {
 			desc := "receiver type inferred: " + typeName + "." + call.CalleeName
 			tier := resolver.TierReceiverType
-			if recvType.Origin == resolver.OriginReturnType && recvType.Confidence < 0.85 {
+			if speculativeChain || (recvType.Origin == resolver.OriginReturnType && recvType.Confidence < 0.85) {
 				tier = resolver.TierTypeNarrowed
 			}
 			if viaBase != "" {
@@ -1004,6 +1007,163 @@ func isShadowedByPythonParam(file *parser.ParsedFile, callerQName, name string) 
 		break
 	}
 	return false
+}
+
+func lookupPythonReceiverType(
+	rc *resolver.ResolutionContext,
+	callerQName, enclosingClsQName, recv string,
+	types map[string]resolver.TypeInfo,
+	localClassesByName, localClassesByQName map[string]parser.ParsedClass,
+	bindings *pyBindings,
+	modScope string,
+) (resolver.TypeInfo, bool, bool) {
+	parts := splitReceiverChain(recv)
+	direct, directOK := LookupScopedReceiverType(rc, callerQName, enclosingClsQName, recv, types, localClassesByQName)
+	if directOK && !strings.Contains(recv, "(") {
+		return direct, true, false
+	}
+	if len(parts) < 2 {
+		return direct, directOK, false
+	}
+	prefix := strings.TrimSpace(parts[0])
+	var cur resolver.TypeInfo
+	var ok bool
+	if (prefix == "self" || prefix == "cls") && enclosingClsQName != "" {
+		className := ""
+		if cls, found := localClassesByQName[enclosingClsQName]; found {
+			className = cls.Name
+		} else if rc != nil && rc.View != nil {
+			for _, node := range rc.View.GetByQName(enclosingClsQName) {
+				if node.Kind == graph.KindClass {
+					className = node.Name
+					break
+				}
+			}
+		}
+		if className != "" {
+			cur = resolver.TypeInfo{
+				Name:    className,
+				QName:   enclosingClsQName,
+				Package: PackageScopePrefix(enclosingClsQName),
+			}
+			ok = true
+		}
+	} else {
+		cur, ok = LookupScopedReceiverType(rc, callerQName, enclosingClsQName, prefix, types, localClassesByQName)
+	}
+	if !ok {
+		return direct, directOK, strings.Contains(recv, "(")
+	}
+	speculative := false
+	for _, part := range parts[1:] {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return direct, directOK, speculative
+		}
+		if methodName, isCall := stripCallSuffix(part); isCall {
+			if pythonChainCallIsSpeculative(rc, cur, methodName) {
+				speculative = true
+			}
+		}
+		prefix += "." + part
+		if next, found := LookupScopedReceiverType(rc, callerQName, enclosingClsQName, prefix, types, localClassesByQName); found {
+			cur = next
+			continue
+		}
+		fieldName, isCall := stripCallSuffix(part)
+		if isCall {
+			return direct, directOK, speculative
+		}
+		next, found := lookupPythonFieldOnHierarchy(
+			rc, cur, fieldName, localClassesByName, bindings, modScope,
+		)
+		if !found {
+			return direct, directOK, speculative
+		}
+		cur = next
+	}
+	return cur, true, speculative
+}
+
+func pythonChainCallIsSpeculative(rc *resolver.ResolutionContext, cur resolver.TypeInfo, methodName string) bool {
+	if rc == nil || rc.View == nil || cur.QName == "" || methodName == "" {
+		return true
+	}
+	found := false
+	for _, target := range rc.View.GetByQName(cur.QName + "::" + methodName) {
+		if target.Kind != graph.KindFunction {
+			continue
+		}
+		found = true
+		if target.ReturnType == "" {
+			return true
+		}
+	}
+	return !found
+}
+
+func lookupPythonFieldOnHierarchy(
+	rc *resolver.ResolutionContext,
+	cur resolver.TypeInfo,
+	fieldName string,
+	localClassesByName map[string]parser.ParsedClass,
+	bindings *pyBindings,
+	fallbackMod string,
+) (resolver.TypeInfo, bool) {
+	if fieldName == "" || cur.Name == "" {
+		return resolver.TypeInfo{}, false
+	}
+	type classRef struct {
+		pkg  string
+		name string
+	}
+	pkg := pkgOrDefault(cur.Package, PackageScopePrefix(cur.QName))
+	name := resolver.StripTypeDecorations(cur.Name)
+	if name == "" || pkg == "" {
+		return resolver.TypeInfo{}, false
+	}
+
+	visited := make(map[string]struct{})
+	stack := []classRef{{pkg: pkg, name: name}}
+	bindingsCache := make(map[string]*pyBindings)
+	for len(stack) > 0 {
+		next := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		key := next.pkg + "::" + next.name
+		if _, seen := visited[key]; seen {
+			continue
+		}
+		visited[key] = struct{}{}
+
+		if next.pkg == fallbackMod {
+			if cls, found := localClassesByName[next.name]; found {
+				if info, ok := lookupFieldOnParsedClass(cls, fieldName, next.pkg); ok {
+					return info, true
+				}
+			}
+		}
+		if info, ok := lookupCrossFileFieldType(rc, resolver.TypeInfo{
+			Name:    next.name,
+			QName:   next.pkg + "::" + next.name,
+			Package: next.pkg,
+		}, fieldName); ok {
+			return info, true
+		}
+
+		classBindings := bindingsForPythonClass(
+			rc, next.pkg, next.name, bindings, fallbackMod, bindingsCache,
+		)
+		bases := lookupPythonBases(rc, next.pkg, next.name, localClassesByName, fallbackMod)
+		for i := len(bases) - 1; i >= 0; i-- {
+			basePkg, baseName := resolvePythonBaseRef(
+				rc, next.pkg, bases[i], localClassesByName, classBindings, fallbackMod,
+			)
+			if baseName != "" {
+				stack = append(stack, classRef{pkg: basePkg, name: baseName})
+			}
+		}
+	}
+	return resolver.TypeInfo{}, false
 }
 
 func resolvePythonModuleCallChainType(rc *resolver.ResolutionContext, b *pyBindings, callerQName, recv string) (resolver.TypeInfo, bool) {
