@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
+	"github.com/roshankumar0036singh/gographctx/internal/parser"
 	"github.com/roshankumar0036singh/gographctx/internal/pipeline"
 )
 
@@ -30,6 +31,10 @@ func TestDiscoverFilesMixedLanguagesIgnoresAndDeterminism(t *testing.T) {
 		"node_modules/dep/index.js":  "module.exports = {};\n",
 		"crates/core/src/lib.rs":     "pub fn ping() {}\n",
 		"jvm/src/com/acme/Main.java": "package com.acme; class Main {}\n",
+		"app/Program.cs":             "class Program {}",
+		"app/obj/Debug/Generated.cs": "class Generated {}",
+		"app/bin/Temp.CS":            "class Temp {}",
+		"app/bin/tool.py":            "print(1)",
 		"scripts/run.sh":             "echo hi\n",
 	}
 	for rel, body := range files {
@@ -54,6 +59,7 @@ func TestDiscoverFilesMixedLanguagesIgnoresAndDeterminism(t *testing.T) {
 	}
 
 	wantRels := []string{
+		"app/Program.cs", "app/bin/tool.py",
 		"cmd/app/main.go",
 		"crates/core/src/lib.rs",
 		"jvm/src/com/acme/Main.java",
@@ -73,7 +79,7 @@ func TestDiscoverFilesMixedLanguagesIgnoresAndDeterminism(t *testing.T) {
 	if res.Stats.UnsupportedFiles < 2 { // README.md, scripts/run.sh
 		t.Fatalf("expected unsupported counts >= 2, got %+v", res.Stats)
 	}
-	if res.Stats.CountByLang["python"] != 2 || res.Stats.CountByLang["tsx"] != 1 {
+	if res.Stats.CountByLang["csharp"] != 1 || res.Stats.CountByLang["python"] != 3 || res.Stats.CountByLang["tsx"] != 1 {
 		t.Fatalf("unexpected CountByLang: %+v", res.Stats.CountByLang)
 	}
 
@@ -126,6 +132,12 @@ func TestDiscoverFilesSymlinkHandling(t *testing.T) {
 	}
 	if followRes.Stats.MatchedFiles != 2 || followRes.Stats.SymlinksSkipped != 1 {
 		t.Fatalf("expected 2 matched files and 1 circular loop skipped, got files=%+v stats=%+v", followRes.Files, followRes.Stats)
+	}
+}
+
+func TestCSharpDiscoveryRequiresExtractorForIndexing(t *testing.T) {
+	if _, ok := pipeline.DetectLanguage("Program.cs", &parser.Registry{}); ok {
+		t.Fatal("discovery returned C# to an indexer without a C# extractor")
 	}
 }
 
