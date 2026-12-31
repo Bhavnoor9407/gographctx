@@ -29,6 +29,7 @@ var Version = "0.3.0"
 type commonFlags struct {
 	configPath string
 	verbose    bool
+	quiet      bool
 	force      bool
 	workers    int
 	format     string
@@ -92,6 +93,8 @@ func registerCommonFlags(fs *flag.FlagSet, cf *commonFlags, defaultFormat string
 	cf.format = defaultFormat
 	fs.StringVar(&cf.configPath, "config", "", "path to .ggctxrc config file")
 	fs.BoolVar(&cf.verbose, "verbose", false, "enable verbose logging to stderr")
+	fs.BoolVar(&cf.quiet, "quiet", false, "suppress non-error output")
+	fs.BoolVar(&cf.quiet, "q", false, "shorthand for --quiet")
 	fs.BoolVar(&cf.force, "force", false, "force full re-index even if unchanged")
 	fs.IntVar(&cf.workers, "workers", 0, "override parser/resolver worker count")
 	fs.StringVar(&cf.format, "format", defaultFormat, "output format: json or text")
@@ -235,7 +238,7 @@ func runIndex(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		_, _ = fmt.Fprintf(errOut, "index failed: %v\n", err)
 		return 1
 	}
-	if cf.verbose && len(res.Errors) > 0 {
+	if cf.verbose && !cf.quiet && len(res.Errors) > 0 {
 		for _, fe := range res.Errors {
 			_, _ = fmt.Fprintf(errOut, "warn: %v\n", fe)
 		}
@@ -266,7 +269,9 @@ func runIndex(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		return 0
 	}
 
-	_, _ = fmt.Fprint(out, res.FormatSummary())
+	if !cf.quiet {
+		_, _ = fmt.Fprint(out, res.FormatSummary())
+	}
 	return 0
 }
 
@@ -305,7 +310,7 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 		return 1
 	}
 
-	g, err := loadOrIndexGraph(ctx, absRoot, cfg, cf.force, cf.verbose, errOut)
+	g, err := loadOrIndexGraph(ctx, absRoot, cfg, cf.force, cf.verbose && !cf.quiet, errOut)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "serve prepare index: %v\n", err)
 		return 1
@@ -378,6 +383,9 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	if noMCP {
 		watchOut = out
 	}
+	if cf.quiet {
+		watchOut = io.Discard
+	}
 
 	fw, err := watcher.NewFileWatcher(eng, cfg, watcher.WatchOptions{
 		Debounce: cfg.DebounceDuration(),
@@ -400,7 +408,7 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 		watchErrCh <- fw.Start(watchCtx)
 	}()
 
-	if cf.verbose {
+	if cf.verbose && !cf.quiet {
 		_, _ = fmt.Fprintf(errOut, "watching %s (%d directories)...\n", absRoot, fw.WatchedDirCount())
 	}
 
@@ -509,7 +517,7 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		return 1
 	}
 
-	g, err := loadOrIndexGraph(ctx, absRoot, cfg, cf.force, cf.verbose, errOut)
+	g, err := loadOrIndexGraph(ctx, absRoot, cfg, cf.force, cf.verbose && !cf.quiet, errOut)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "query load index: %v\n", err)
 		return 1
@@ -694,24 +702,26 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		return 0
 	}
 
-	_, _ = fmt.Fprintf(out, "GoGraphCtx Index Stats (%s)\n", absRoot)
-	_, _ = fmt.Fprintf(out, "  Snapshot : %s (load: %.1fms, wal frames: %d)\n",
-		snapPath, float64(time.Since(start).Microseconds())/1000.0, lstats.WALFramesApplied)
-	_, _ = fmt.Fprintf(out, "  Files    : %d\n", repoStats.FileCount)
-	_, _ = fmt.Fprintf(out, "  Nodes    : %d\n", repoStats.NodeCount)
-	_, _ = fmt.Fprintf(out, "  Edges    : %d (coverage: %.1f%%)\n", repoStats.EdgeCount, repoStats.ResolutionCoverage*100)
-	_, _ = fmt.Fprintf(out, "  CallSites: %d\n", repoStats.CallSiteCount)
-	if len(repoStats.NodesByLanguage) > 0 {
-		langs := make([]string, 0, len(repoStats.NodesByLanguage))
-		for l := range repoStats.NodesByLanguage {
-			langs = append(langs, l)
+	if !cf.quiet {
+		_, _ = fmt.Fprintf(out, "GoGraphCtx Index Stats (%s)\n", absRoot)
+		_, _ = fmt.Fprintf(out, "  Snapshot : %s (load: %.1fms, wal frames: %d)\n",
+			snapPath, float64(time.Since(start).Microseconds())/1000.0, lstats.WALFramesApplied)
+		_, _ = fmt.Fprintf(out, "  Files    : %d\n", repoStats.FileCount)
+		_, _ = fmt.Fprintf(out, "  Nodes    : %d\n", repoStats.NodeCount)
+		_, _ = fmt.Fprintf(out, "  Edges    : %d (coverage: %.1f%%)\n", repoStats.EdgeCount, repoStats.ResolutionCoverage*100)
+		_, _ = fmt.Fprintf(out, "  CallSites: %d\n", repoStats.CallSiteCount)
+		if len(repoStats.NodesByLanguage) > 0 {
+			langs := make([]string, 0, len(repoStats.NodesByLanguage))
+			for l := range repoStats.NodesByLanguage {
+				langs = append(langs, l)
+			}
+			slices.Sort(langs)
+			var parts []string
+			for _, l := range langs {
+				parts = append(parts, fmt.Sprintf("%s=%d", l, repoStats.NodesByLanguage[l]))
+			}
+			_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 		}
-		slices.Sort(langs)
-		var parts []string
-		for _, l := range langs {
-			parts = append(parts, fmt.Sprintf("%s=%d", l, repoStats.NodesByLanguage[l]))
-		}
-		_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 	}
 	if *audit {
 		writeResolutionAudit(out, g.ResolutionAudit())
@@ -820,8 +830,10 @@ func runExport(args []string, out io.Writer, errOut io.Writer) int {
 		})
 		return 0
 	}
-	_, _ = fmt.Fprintf(out, "Exported bundle %s (%d nodes, %d edges, manifest=%v)\n",
-		absOut, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	if !cf.quiet {
+		_, _ = fmt.Fprintf(out, "Exported bundle %s (%d nodes, %d edges, manifest=%v)\n",
+			absOut, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	}
 	return 0
 }
 
@@ -882,8 +894,10 @@ func runImport(args []string, out io.Writer, errOut io.Writer) int {
 		})
 		return 0
 	}
-	_, _ = fmt.Fprintf(out, "Imported bundle %s -> %s (%d nodes, %d edges, manifest=%v)\n",
-		bundlePath, storeDir, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	if !cf.quiet {
+		_, _ = fmt.Fprintf(out, "Imported bundle %s -> %s (%d nodes, %d edges, manifest=%v)\n",
+			bundlePath, storeDir, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	}
 	return 0
 }
 
@@ -912,5 +926,6 @@ Common Flags:
   --workers <n>                Worker concurrency override
   --format <json|text>         Output format
   --verbose                    Verbose logging to stderr
+  -q, --quiet                  Suppress non-error output
 `)
 }
