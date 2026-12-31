@@ -299,6 +299,7 @@ func BuildResolvedFragment(pf *parser.ParsedFile, fr *resolver.FileResolution, v
 	if err != nil {
 		return graph.FileFragment{}, err
 	}
+	syncFragmentOccurrencesFromView(&frag, view)
 	if fr == nil {
 		return frag, nil
 	}
@@ -558,6 +559,7 @@ func BuildGraph(ctx context.Context, parsed []*parser.ParsedFile, resolved map[s
 		}
 		symFrags = append(symFrags, frag)
 	}
+	disambiguateFragmentsOccurrences(symFrags)
 	if err := g.MergeFragments(symFrags); err != nil {
 		return nil, fmt.Errorf("merge structural fragments: %w", err)
 	}
@@ -635,6 +637,92 @@ func ApplyResolutions(ctx context.Context, g *graph.Graph, parsed []*parser.Pars
 		}
 	}
 	return nil
+}
+
+func remapFragmentNodeUID(n *graph.Node, newOcc uint16, uidRemap map[graph.UID]graph.UID) {
+	if n.Occurrence == newOcc {
+		return
+	}
+	oldUID := n.UID
+	n.Occurrence = newOcc
+	n.UID = graph.ComputeNodeUID(*n)
+	if n.UID != oldUID {
+		uidRemap[oldUID] = n.UID
+	}
+}
+
+func applyFragmentUIDRemap(frag *graph.FileFragment, uidRemap map[graph.UID]graph.UID) {
+	if len(uidRemap) == 0 {
+		return
+	}
+	for j := range frag.Edges {
+		e := &frag.Edges[j]
+		if nu, ok := uidRemap[e.Source]; ok {
+			e.Source = nu
+		}
+		if nu, ok := uidRemap[e.Target]; ok {
+			e.Target = nu
+		}
+	}
+}
+
+// disambiguateFragmentsOccurrences bumps Occurrence deterministically across sorted
+// file fragments when multiple files declare the same (Kind, QName) (e.g. C# partial classes).
+func disambiguateFragmentsOccurrences(frags []graph.FileFragment) {
+	globalCounts := make(map[string]uint16)
+	for i := range frags {
+		uidRemap := make(map[graph.UID]graph.UID)
+		for j := range frags[i].Nodes {
+			n := &frags[i].Nodes[j]
+			if n.Kind == graph.KindFile || n.Kind == graph.KindModule {
+				continue
+			}
+			key := n.Kind.String() + "|" + n.QName
+			occ := globalCounts[key]
+			if occ > n.Occurrence {
+				remapFragmentNodeUID(n, occ, uidRemap)
+			}
+			if n.Occurrence+1 > globalCounts[key] {
+				globalCounts[key] = n.Occurrence + 1
+			}
+		}
+		applyFragmentUIDRemap(&frags[i], uidRemap)
+	}
+}
+
+// syncFragmentOccurrencesFromView aligns structural node Occurrences/UIDs in frag
+// with the already-disambiguated nodes present in view for frag.File.
+func syncFragmentOccurrencesFromView(frag *graph.FileFragment, view *graph.ReadView) {
+	if view == nil || frag == nil {
+		return
+	}
+	byKey := make(map[string][]uint16)
+	for _, existing := range view.GetByFile(frag.File) {
+		if existing.Kind == graph.KindFile || existing.Kind == graph.KindModule || existing.Kind == graph.KindExternal {
+			continue
+		}
+		key := existing.Kind.String() + "|" + existing.QName
+		byKey[key] = append(byKey[key], existing.Occurrence)
+	}
+	for k := range byKey {
+		slices.Sort(byKey[k])
+	}
+	idxMap := make(map[string]int, len(byKey))
+	uidRemap := make(map[graph.UID]graph.UID)
+	for j := range frag.Nodes {
+		n := &frag.Nodes[j]
+		if n.Kind == graph.KindFile || n.Kind == graph.KindModule || n.Kind == graph.KindExternal {
+			continue
+		}
+		key := n.Kind.String() + "|" + n.QName
+		occs := byKey[key]
+		pos := idxMap[key]
+		if pos < len(occs) {
+			remapFragmentNodeUID(n, occs[pos], uidRemap)
+			idxMap[key] = pos + 1
+		}
+	}
+	applyFragmentUIDRemap(frag, uidRemap)
 }
 
 func lookupFileNodeUID(targetFile, selfPath string, selfUID graph.UID, view *graph.ReadView) (graph.UID, bool) {

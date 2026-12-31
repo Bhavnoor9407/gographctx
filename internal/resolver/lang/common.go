@@ -48,25 +48,56 @@ func ResolveCallerUIDForFile(rc *resolver.ResolutionContext, file *parser.Parsed
 			return nodes[0].UID
 		}
 		if len(nodes) > 1 {
-			// Match sibling functions (such as multiple Go init() functions) by closest span.
-			var best graph.Node
-			bestDist := uint32(0xffffffff)
-			for _, n := range nodes {
-				if line >= n.StartLine && (n.EndLine == 0 || line <= n.EndLine) {
-					return n.UID
+			pickBySpan := func(cands []graph.Node) graph.Node {
+				var best graph.Node
+				bestSpan := uint32(0xffffffff)
+				bestDist := uint32(0xffffffff)
+				inSpan := false
+				for _, n := range cands {
+					if line >= n.StartLine && (n.EndLine == 0 || line <= n.EndLine) {
+						span := uint32(0xffffffff)
+						if n.EndLine >= n.StartLine && n.EndLine > 0 {
+							span = n.EndLine - n.StartLine
+						}
+						if !inSpan || span < bestSpan {
+							inSpan = true
+							bestSpan = span
+							best = n
+						}
+						continue
+					}
+					if inSpan {
+						continue
+					}
+					var dist uint32
+					if line >= n.StartLine {
+						dist = line - n.StartLine
+					} else {
+						dist = n.StartLine - line
+					}
+					if dist < bestDist {
+						bestDist = dist
+						best = n
+					}
 				}
-				var dist uint32
-				if line >= n.StartLine {
-					dist = line - n.StartLine
-				} else {
-					dist = n.StartLine - line
+				return best
+			}
+			// Prefer nodes declared in the caller's own file (partial classes / split files)
+			// before falling back across files.
+			if file != nil && file.Path != "" {
+				var sameFile []graph.Node
+				for _, n := range nodes {
+					if n.File == file.Path {
+						sameFile = append(sameFile, n)
+					}
 				}
-				if dist < bestDist {
-					bestDist = dist
-					best = n
+				if len(sameFile) > 0 {
+					if best := pickBySpan(sameFile); !best.UID.IsZero() {
+						return best.UID
+					}
 				}
 			}
-			if !best.UID.IsZero() {
+			if best := pickBySpan(nodes); !best.UID.IsZero() {
 				return best.UID
 			}
 		}

@@ -146,10 +146,11 @@ namespace App;
 public class Worker {
  public void Over(int a) {}
  public void Over(string a) {}
- public void Run(string text) {
+ public void Run(string text, object raw) {
   Console.WriteLine(text);
   _ = text.Trim();
   Over(1);
+  Over(raw);
  }
 }
 `
@@ -179,4 +180,132 @@ public class Worker {
 	if ambigCount != 1 || !sawAmbigReason {
 		t.Fatalf("AmbiguousCallSites = %d (sawAmbigReason=%v), want 1; sites=%+v", ambigCount, sawAmbigReason, res.Graph.GetCallSites())
 	}
+}
+
+func TestCSharpPartialOverloadsConstraintsAndLinks(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"Types.cs": `namespace Acme;
+public interface IBuilder {
+    void Build();
+}
+public struct Masks {
+    public int Bits;
+}
+public struct FastBuilder : IBuilder {
+    public void Build() {}
+}
+public sealed class PrimaryBox(int id, string name) {
+    public void Ping() {}
+}
+#if !NET
+internal static class PlatformMem {
+    public static void Copy() {}
+}
+#endif
+`,
+		"Writer.cs": `namespace Acme;
+public partial class Writer {
+    private readonly Masks? cached;
+    public void Write(int n) {
+        var m = new Masks();
+        Touch(m);
+        RunBuilder<FastBuilder>(default(FastBuilder));
+        var box = new PrimaryBox(n, "x");
+        if (this.cached is { } p) Touch(p);
+    }
+    private void Touch(Masks m) {}
+}
+`,
+		"Writer.Records.cs": `namespace Acme;
+public partial class Writer {
+    public void Write(string s) {
+        Finish(s);
+    }
+    private void Finish(string s) {}
+}
+`,
+		"Runner.cs": `using System;
+namespace Acme;
+public class Runner {
+    public void RunBuilder<TB>(TB b) where TB : struct, IBuilder {
+        default(TB).Build();
+    }
+    public void Dispatch(Writer w, object raw) {
+        w.Write(42);
+        w.Write("ok");
+        ((PrimaryBox)raw!).Ping();
+    }
+    public Action<Writer> MakeHandler() =>
+        writer => writer.Write("lambda");
+#if NET
+    public void NetOnly() {
+        PlatformMem.Copy();
+    }
+#endif
+}
+`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := pipeline.IndexRepository(context.Background(), root, config.DefaultConfig(), pipeline.IndexOptions{Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Graph.View(func(v *graph.ReadView) {
+		unique := func(q string) graph.Node {
+			n, err := v.GetUniqueByQName(q)
+			if err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+			return n
+		}
+		writes := v.GetByQName("Acme::Writer::Write")
+		if len(writes) != 2 {
+			t.Fatalf("expected 2 distinct partial Write overloads, got %d (%+v)", len(writes), writes)
+		}
+		var writeInt, writeStr graph.Node
+		for _, w := range writes {
+			if w.File == "Writer.cs" {
+				writeInt = w
+			} else if w.File == "Writer.Records.cs" {
+				writeStr = w
+			}
+		}
+		if writeInt.UID.IsZero() || writeStr.UID.IsZero() {
+			t.Fatalf("expected Write nodes in Writer.cs and Writer.Records.cs, got %+v", writes)
+		}
+		if !v.HasEdge(writeInt.UID, unique("Acme::Writer::Touch").UID, graph.EdgeCalls) {
+			t.Error("missing Writer.cs Write(int) -> Touch call")
+		}
+		if !v.HasEdge(writeStr.UID, unique("Acme::Writer::Finish").UID, graph.EdgeCalls) {
+			t.Error("missing Writer.Records.cs Write(string) -> Finish call")
+		}
+		if !v.HasEdge(writeInt.UID, unique("Acme::Masks").UID, graph.EdgeCalls) {
+			t.Error("missing implicit 0-arg struct ctor call Acme::Masks")
+		}
+		if !v.HasEdge(writeInt.UID, unique("Acme::PrimaryBox::PrimaryBox").UID, graph.EdgeCalls) {
+			t.Error("missing primary constructor call Acme::PrimaryBox::PrimaryBox")
+		}
+		if !v.HasEdge(unique("Acme::Runner::RunBuilder").UID, unique("Acme::IBuilder::Build").UID, graph.EdgeCalls) {
+			t.Error("expected constrained default(TB).Build() -> IBuilder::Build")
+		}
+		dispatch := unique("Acme::Runner::Dispatch")
+		if !v.HasEdge(dispatch.UID, writeInt.UID, graph.EdgeCalls) || !v.HasEdge(dispatch.UID, writeStr.UID, graph.EdgeCalls) ||
+			!v.HasEdge(dispatch.UID, unique("Acme::PrimaryBox::Ping").UID, graph.EdgeCalls) {
+			t.Errorf("expected Dispatch overload narrowing + cast call; callees=%+v", v.GetCallees(dispatch.UID))
+		}
+		if !v.HasEdge(unique("Acme::Runner::MakeHandler").UID, writeStr.UID, graph.EdgeCalls) {
+			t.Error("expected lambda delegate param Action<Writer> to resolve writer.Write(\"lambda\")")
+		}
+		if v.HasEdge(unique("Acme::Runner::NetOnly").UID, unique("Acme::PlatformMem::Copy").UID, graph.EdgeCalls) {
+			t.Error("#if NET caller should not resolve to #if !NET declaration")
+		}
+		if !v.HasEdge(unique("Acme::FastBuilder").UID, unique("Acme::IBuilder").UID, graph.EdgeImplements) {
+			t.Error("expected IMPLEMENTS edge between FastBuilder and IBuilder")
+		}
+	})
 }

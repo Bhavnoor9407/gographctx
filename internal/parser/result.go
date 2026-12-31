@@ -77,25 +77,27 @@ type ParsedCounts struct {
 
 // ParsedFunction represents a top-level function, method, or closure definition.
 type ParsedFunction struct {
-	Name          string           `json:"name"`
-	QName         string           `json:"qualified_name"`
-	Kind          graph.NodeKind   `json:"kind,omitempty"`
-	Receiver      string           `json:"receiver,omitempty"`
-	ReceiverType  string           `json:"receiver_type,omitempty"`
-	StartLine     uint32           `json:"start_line"`
-	EndLine       uint32           `json:"end_line"`
-	Params        []graph.Param    `json:"params,omitempty"`
-	ReturnType    string           `json:"return_type,omitempty"`
-	Signature     string           `json:"signature,omitempty"`
-	TypeParams    []string         `json:"type_params,omitempty"`
-	Exported      bool             `json:"exported,omitempty"`
-	IsMethod      bool             `json:"is_method,omitempty"`
-	IsAsync       bool             `json:"is_async,omitempty"`
-	IsConstructor bool             `json:"is_constructor,omitempty"`
-	Decorators    []string         `json:"decorators,omitempty"`
-	Docstring     string           `json:"docstring,omitempty"`
-	Complexity    uint16           `json:"complexity,omitempty"`
-	ReturnExprs   []ParsedLocalVar `json:"return_exprs,omitempty"`
+	Name                 string           `json:"name"`
+	QName                string           `json:"qualified_name"`
+	Kind                 graph.NodeKind   `json:"kind,omitempty"`
+	Receiver             string           `json:"receiver,omitempty"`
+	ReceiverType         string           `json:"receiver_type,omitempty"`
+	StartLine            uint32           `json:"start_line"`
+	EndLine              uint32           `json:"end_line"`
+	Params               []graph.Param    `json:"params,omitempty"`
+	ReturnType           string           `json:"return_type,omitempty"`
+	Signature            string           `json:"signature,omitempty"`
+	TypeParams           []string         `json:"type_params,omitempty"`
+	TypeParamConstraints []string         `json:"type_param_constraints,omitempty"`
+	CondTag              string           `json:"cond_tag,omitempty"`
+	Exported             bool             `json:"exported,omitempty"`
+	IsMethod             bool             `json:"is_method,omitempty"`
+	IsAsync              bool             `json:"is_async,omitempty"`
+	IsConstructor        bool             `json:"is_constructor,omitempty"`
+	Decorators           []string         `json:"decorators,omitempty"`
+	Docstring            string           `json:"docstring,omitempty"`
+	Complexity           uint16           `json:"complexity,omitempty"`
+	ReturnExprs          []ParsedLocalVar `json:"return_exprs,omitempty"`
 }
 
 // EffectiveKind returns Kind when explicitly set, defaulting to KindFunction.
@@ -120,6 +122,7 @@ type ParsedClass struct {
 	Fields     []ParsedField  `json:"fields,omitempty"`
 	Decorators []string       `json:"decorators,omitempty"`
 	Docstring  string         `json:"docstring,omitempty"`
+	CondTag    string         `json:"cond_tag,omitempty"`
 }
 
 // EffectiveKind returns Kind when explicitly set, defaulting to KindClass.
@@ -157,18 +160,23 @@ type ParsedImport struct {
 
 // ParsedCall represents a syntactic function, method, or constructor call site.
 type ParsedCall struct {
-	CallerQName     string `json:"caller_qname"`
-	CalleeName      string `json:"callee_name"`
-	ReceiverName    string `json:"receiver_name,omitempty"`
-	ReceiverBinding string `json:"receiver_binding,omitempty"`
-	ReceiverElement bool   `json:"receiver_element,omitempty"`
-	Qualifier       string `json:"qualifier,omitempty"`
-	Line            uint32 `json:"line"`
-	Col             uint32 `json:"col,omitempty"`
-	ArgumentCount   uint16 `json:"argument_count,omitempty"`
-	IsMethodCall    bool   `json:"is_method_call,omitempty"`
-	IsDynamic       bool   `json:"is_dynamic,omitempty"`
-	IsConstructor   bool   `json:"is_constructor,omitempty"`
+	CallerQName     string   `json:"caller_qname"`
+	CalleeName      string   `json:"callee_name"`
+	ReceiverName    string   `json:"receiver_name,omitempty"`
+	ReceiverBinding string   `json:"receiver_binding,omitempty"`
+	ReceiverElement bool     `json:"receiver_element,omitempty"`
+	Qualifier       string   `json:"qualifier,omitempty"`
+	Line            uint32   `json:"line"`
+	Col             uint32   `json:"col,omitempty"`
+	ArgumentCount   uint16   `json:"argument_count,omitempty"`
+	ArgTypes        []string `json:"arg_types,omitempty"`
+	HasTypeArgs     bool     `json:"has_type_args,omitempty"`
+	TypeArgCount    uint8    `json:"type_arg_count,omitempty"`
+	TypeArgNames    []string `json:"type_arg_names,omitempty"`
+	CondTag         string   `json:"cond_tag,omitempty"`
+	IsMethodCall    bool     `json:"is_method_call,omitempty"`
+	IsDynamic       bool     `json:"is_dynamic,omitempty"`
+	IsConstructor   bool     `json:"is_constructor,omitempty"`
 }
 
 // ParsedVariable represents a module-level variable or constant declaration.
