@@ -711,7 +711,6 @@ func TestRunDoctor(t *testing.T) {
 	})
 }
 
-<<<<<<< HEAD
 func TestCLISubcommandsQuietFlag(t *testing.T) {
 	ctx := context.Background()
 	repo := createCLIFixtureRepo(t)
