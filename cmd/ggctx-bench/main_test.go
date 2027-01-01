@@ -90,3 +90,16 @@ func TestResolveCLIBinaryPath(t *testing.T) {
 		t.Fatalf("resolved %q does not point to %q", resolved, binFile)
 	}
 }
+
+func TestSerenaIndexComplete(t *testing.T) {
+	for out, want := range map[string]bool{
+		"Indexing...\nIndexed files per language: python=83\r\n":         true,
+		"Indexed files per language: python=0":                           false,
+		"Indexed files per language: python=82\nFailed to index 1 files": false,
+		"Indexing...": false,
+	} {
+		if serenaIndexComplete(out) != want {
+			t.Errorf("unexpected index status for %q", out)
+		}
+	}
+}
