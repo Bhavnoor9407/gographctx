@@ -793,25 +793,6 @@ func csArgInnerExpr(n *gotreesitter.Node, lang *gotreesitter.Language) (expr *go
 	return expr, hasOut
 }
 
-func csIsGenericCloseBinary(n *gotreesitter.Node, lang *gotreesitter.Language) (typeArg string, ok bool) {
-	if n == nil || n.Type(lang) != "binary_expression" {
-		return "", false
-	}
-	op := n.ChildByFieldName("operator", lang)
-	if op == nil || strings.TrimSpace(string(op.Type(lang))) != ">" {
-		return "", false
-	}
-	right := n.ChildByFieldName("right", lang)
-	if right == nil {
-		return "", false
-	}
-	rt := right.Type(lang)
-	if rt != "parenthesized_expression" && rt != "tuple_expression" && rt != "argument_list" {
-		return "", false
-	}
-	return "", true
-}
-
 func (e *csExtractor) collectArgs(argsNode *gotreesitter.Node, owner int, scope string) (uint16, []string) {
 	if argsNode == nil {
 		return 0, nil
