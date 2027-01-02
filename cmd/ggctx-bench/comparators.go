@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,7 +166,7 @@ func benchCGCComparator(ctx context.Context, repoDir string) ToolBenchmarkResult
 	// Run cgc index with a bounded timeout; fall back to embedded KuzuDB if the
 	// configured database backend (e.g. Neo4j) is unavailable in this environment.
 	start := time.Now()
-	rssBytes, idxOut, idxErr := runMeasuredCapture(ctx, copyDir, 45*time.Second, bin, "index", ".")
+	rssBytes, idxOut, idxErr := runMeasuredCapture(ctx, copyDir, 120*time.Second, bin, "index", ".")
 	dbArgs := []string(nil)
 	var kuzuDir string
 	if idxErr != nil {
@@ -242,7 +243,12 @@ func benchSCIPComparator(ctx context.Context, repoDir, corpusKind string) (ToolB
 		args = []string{}
 	default:
 		binName = "scip-python"
-		args = []string{"index", "--project-name", filepath.Base(repoDir), "."}
+		args = []string{"index", "--project-name", filepath.Base(repoDir)}
+		// Generated corpora have no Git revision for scip-python to infer.
+		if corpusKind != "custom" {
+			args = append(args, "--project-version", "0.0.0-synthetic")
+		}
+		args = append(args, ".")
 	}
 
 	bin, err := exec.LookPath(binName)
@@ -445,8 +451,26 @@ func benchSerenaComparator(ctx context.Context, repoDir string) ToolBenchmarkRes
 	if ver, verr := runCapture(ctx, repoDir, 10*time.Second, bin, "--version"); verr == nil {
 		res.Version = firstLine(ver)
 	}
-	res.Status = "skipped"
-	res.Reason = "serena LSP session benchmark requires configured project language server"
+	// Project indexing writes .serena metadata. Keep it out of the source corpus.
+	dir, err := copyRepoTemp(repoDir)
+	if err != nil {
+		res.Status, res.Reason = "error", err.Error()
+		return res
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	start := time.Now()
+	peak, out, err := runMeasuredCapture(ctx, dir, 120*time.Second, bin, "project", "index", dir)
+	res.IndexDurationMs = float64(time.Since(start).Microseconds()) / 1000
+	res.PeakRSSMB = float64(peak) / (1024 * 1024)
+	if err != nil {
+		res.Status, res.Reason = "error", fmt.Sprintf("serena project index: %v", err)
+		return res
+	}
+	if !serenaIndexComplete(out) {
+		res.Status, res.Reason = "error", "Serena did not confirm complete indexing"
+		return res
+	}
+	res.Status = "ok"
 	return res
 }
 
@@ -542,7 +566,7 @@ func runMeasuredCapture(ctx context.Context, dir string, timeout time.Duration, 
 }
 
 func copyRepoTemp(src string) (string, error) {
-	dst, err := os.MkdirTemp("", "ggctx-cgc-bench-*")
+	dst, err := os.MkdirTemp("", "ggctx-bench-copy-*")
 	if err != nil {
 		return "", err
 	}
@@ -587,4 +611,24 @@ func quantiles(samples []float64) (p50, p95 float64) {
 	p50 = cp[(len(cp)-1)*50/100]
 	p95 = cp[(len(cp)-1)*95/100]
 	return p50, p95
+}
+
+// Serena can exit successfully even after reporting individual file failures.
+func serenaIndexComplete(out string) bool {
+	if strings.Contains(out, "Failed to index") {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		counts, ok := strings.CutPrefix(strings.TrimSpace(line), "Indexed files per language:")
+		if !ok {
+			continue
+		}
+		for _, pair := range strings.Split(counts, ",") {
+			_, count, found := strings.Cut(pair, "=")
+			if n, err := strconv.Atoi(strings.TrimSpace(count)); found && err == nil && n > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
