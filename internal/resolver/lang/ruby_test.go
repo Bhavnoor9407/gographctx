@@ -344,3 +344,78 @@ func TestRubyResolverExternalEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestRubyResolverReopenedNamespacesSingletonDisambiguationAndBareIdents(t *testing.T) {
+	files := []*parser.ParsedFile{
+		{
+			Path:     "faraday/utils.rb",
+			Package:  "faraday",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Utils", QName: "faraday::Faraday::Utils", Kind: graph.KindModule, StartLine: 1},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "escape", QName: "faraday::Faraday::Utils::escape", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Utils", IsMethod: true, Decorators: []string{"ruby:singleton"}, StartLine: 2},
+			},
+		},
+		{
+			Path:     "faraday/utils/params_hash.rb",
+			Package:  "faraday/utils",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Utils", QName: "faraday/utils::Faraday::Utils", Kind: graph.KindModule, StartLine: 1},
+				{Name: "ParamsHash", QName: "faraday/utils::Faraday::Utils::ParamsHash", Kind: graph.KindClass, StartLine: 2},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "[]", QName: "faraday/utils::Faraday::Utils::ParamsHash::[]", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "ParamsHash", IsMethod: true, Decorators: []string{"ruby:singleton"}, StartLine: 3},
+				{Name: "[]", QName: "faraday/utils::Faraday::Utils::ParamsHash::[]", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "ParamsHash", IsMethod: true, StartLine: 6},
+			},
+		},
+		{
+			Path:     "faraday/adapter.rb",
+			Package:  "faraday",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Adapter", QName: "faraday::Faraday::Adapter", Kind: graph.KindClass, StartLine: 1},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "request_timeout", QName: "faraday::Faraday::Adapter::request_timeout", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Adapter", IsMethod: true, StartLine: 2},
+				{Name: "timeout", QName: "faraday::Faraday::Adapter::timeout", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Adapter", IsMethod: true, StartLine: 4},
+			},
+		},
+		{
+			Path:     "faraday/adapter/test.rb",
+			Package:  "faraday/adapter",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				// Empty reopened container class in test.rb must not shadow faraday/adapter.rb's Adapter.
+				{Name: "Adapter", QName: "faraday/adapter::Faraday::Adapter", Kind: graph.KindClass, StartLine: 1},
+				{Name: "Test", QName: "faraday/adapter::Faraday::Adapter::Test", Kind: graph.KindClass, Bases: []string{"Faraday::Adapter"}, StartLine: 2},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "request_timeout", QName: "faraday/adapter::Faraday::Adapter::Test::request_timeout", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Test", IsMethod: true, StartLine: 3},
+				{Name: "run", QName: "faraday/adapter::Faraday::Adapter::Test::run", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Test", IsMethod: true, StartLine: 6},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "faraday/adapter::Faraday::Adapter::Test::request_timeout", CalleeName: "request_timeout", ReceiverName: "super", IsMethodCall: true, Line: 4},
+				{CallerQName: "faraday/adapter::Faraday::Adapter::Test::run", CalleeName: "escape", ReceiverName: "Faraday::Utils", IsMethodCall: true, Line: 7},
+				{CallerQName: "faraday/adapter::Faraday::Adapter::Test::run", CalleeName: "[]", ReceiverName: "Faraday::Utils::ParamsHash", IsMethodCall: true, Line: 8},
+				{CallerQName: "faraday/adapter::Faraday::Adapter::Test::run", CalleeName: "timeout", Qualifier: "<ruby-bare-ident>", Line: 9},
+				{CallerQName: "faraday/adapter::Faraday::Adapter::Test::run", CalleeName: "unmatched_local", Qualifier: "<ruby-bare-ident>", Line: 10},
+			},
+		},
+	}
+
+	res := resolveRubyFiles(t, files...)["faraday/adapter/test.rb"]
+	assertRubyResolved(t, res, "faraday::Faraday::Adapter::request_timeout", resolver.TierSelf)
+	assertRubyResolved(t, res, "faraday::Faraday::Utils::escape", resolver.TierQualifiedImport)
+	assertRubyResolved(t, res, "faraday/utils::Faraday::Utils::ParamsHash::[]", resolver.TierQualifiedImport)
+	assertRubyResolved(t, res, "faraday::Faraday::Adapter::timeout", resolver.TierSelf)
+	assertRubyLink(t, res.Links, "faraday/adapter::Faraday::Adapter::Test", "faraday::Faraday::Adapter")
+
+	for _, uc := range res.Unresolved {
+		if uc.CalleeExpr == "unmatched_local" {
+			t.Fatalf("unmatched bare ident candidate should be discarded silently, got unresolved: %+v", uc)
+		}
+	}
+}

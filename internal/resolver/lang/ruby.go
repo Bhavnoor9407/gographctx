@@ -71,7 +71,62 @@ func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 	if err != nil {
 		return nil, err
 	}
+	scope := rubyPackageScope(file)
+	var imports []resolver.ResolvedImport
+	if rc != nil {
+		imports, _ = r.ResolveImports(ctx, file, rc)
+	}
+	localClasses := make(map[string]parser.ParsedClass, len(file.Classes))
+	for _, cls := range file.Classes {
+		localClasses[cls.QName] = cls
+	}
+	for _, fn := range file.Functions {
+		enclosingClass := findRubyEnclosingClass(fn.QName, localClasses, rc)
+		for _, p := range fn.Params {
+			if p.Name == "" || p.Type == "" {
+				continue
+			}
+			if _, exists := types.Lookup(fn.QName, p.Name); exists {
+				continue
+			}
+			if _, ok := resolveRubyClassesForReceiverForInfer(rc, file, localClasses, scope, enclosingClass, p.Type, imports); ok {
+				types.Set(fn.QName, p.Name, resolver.TypeInfo{
+					Name:       p.Type,
+					Origin:     resolver.OriginParameter,
+					Confidence: resolver.TierTypeNarrowed.Confidence(),
+				})
+			}
+		}
+	}
 	for _, lv := range file.LocalVars {
+		if lv.ScopeQName != "" && lv.Name != "" && lv.ExplicitType != "" {
+			if _, exists := types.Lookup(lv.ScopeQName, lv.Name); !exists {
+				types.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+					Name:       lv.ExplicitType,
+					Origin:     resolver.OriginAssignment,
+					Confidence: resolver.TierTypeNarrowed.Confidence(),
+				})
+			}
+		}
+		// Propagate return types from explicit Ruby factory/method calls (e.g. Env.from(env), default_connection).
+		if lv.ScopeQName != "" && lv.Name != "" && lv.InitCallee != "" {
+			if _, exists := types.Lookup(lv.ScopeQName, lv.Name); !exists {
+				enclosingClass := findRubyEnclosingClass(lv.ScopeQName, localClasses, rc)
+				var targetFn graph.Node
+				if lv.InitReceiver == "" || lv.InitReceiver == "self" || lv.InitReceiver == "self.class" {
+					targetFn, _ = resolveRubyMethod(rc, file, localClasses, enclosingClass, lv.InitCallee, imports, make(map[string]bool))
+				} else if isRubyConstantPath(lv.InitReceiver) {
+					targetFn = resolveRubyQualifiedMethod(rc, file, localClasses, enclosingClass, scope, lv.InitReceiver, lv.InitCallee, imports)
+				}
+				if !targetFn.UID.IsZero() && targetFn.ReturnType != "" {
+					types.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+						Name:       targetFn.ReturnType,
+						Origin:     resolver.OriginReturnType,
+						Confidence: resolver.TierTypeNarrowed.Confidence(),
+					})
+				}
+			}
+		}
 		if !strings.HasPrefix(lv.Name, "@") || strings.HasPrefix(lv.Name, "@@") {
 			continue
 		}
@@ -128,7 +183,7 @@ func (r *RubyResolver) ResolveCalls(
 		var tier graph.ResolutionTier
 
 		switch receiver {
-		case "self":
+		case "self", "self.class":
 			target, _ = resolveRubyMethod(rc, file, localClasses, enclosingClass, call.CalleeName, imports, make(map[string]bool))
 			if !target.UID.IsZero() {
 				tier = resolver.TierSelf
@@ -145,9 +200,9 @@ func (r *RubyResolver) ResolveCalls(
 		default:
 			if isRubyConstantPath(receiver) {
 				if call.CalleeName == "new" {
-					target, tier = resolveRubyConstructorCall(rc, file, localClasses, scope, receiver, imports)
+					target, tier = resolveRubyConstructorCall(rc, file, localClasses, enclosingClass, scope, receiver, imports)
 				} else {
-					target = resolveRubyQualifiedMethod(rc, file, localClasses, scope, receiver, call.CalleeName, imports)
+					target = resolveRubyQualifiedMethod(rc, file, localClasses, enclosingClass, scope, receiver, call.CalleeName, imports)
 					if !target.UID.IsZero() {
 						tier = resolver.TierQualifiedImport
 					}
@@ -173,6 +228,9 @@ func (r *RubyResolver) ResolveCalls(
 		}
 
 		if target.UID.IsZero() {
+			if call.Qualifier == "<ruby-bare-ident>" {
+				continue
+			}
 			uc := unresolvedRubyCall(file, callerUID, call, scope, "unresolved Ruby call")
 			if !call.IsDynamic && isRubyExternalCall(rc, file, localClasses, scope, receiver, call, imports, types) {
 				uc.Status = graph.CallStatusExternal
@@ -295,6 +353,9 @@ func rubyRequiredFile(rc *resolver.ResolutionContext, sourcePath, importPath str
 func rubyCallReceiver(call parser.ParsedCall) string {
 	receiver := strings.TrimSpace(call.ReceiverName)
 	qualifier := strings.TrimSpace(call.Qualifier)
+	if qualifier == "<ruby-bare-ident>" {
+		qualifier = ""
+	}
 	if qualifier != "" && receiver != "" && receiver != qualifier && !strings.HasPrefix(receiver, qualifier+"::") {
 		receiver = qualifier + "::" + receiver
 	} else if receiver == "" {
@@ -324,6 +385,7 @@ func resolveRubyQualifiedMethod(
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
 	localClasses map[string]parser.ParsedClass,
+	enclosingClass parser.ParsedClass,
 	scope, receiver, method string,
 	imports []resolver.ResolvedImport,
 ) graph.Node {
@@ -343,7 +405,7 @@ func resolveRubyQualifiedMethod(
 	}
 	for _, qname := range candidates {
 		if rc != nil && rc.View != nil {
-			if target, ok := rubyUniqueFunction(rc.View.GetByQName(qname)); ok {
+			if target, ok := rubyUniqueFunctionWithPreference(rc.View.GetByQName(qname), true); ok {
 				return target
 			}
 		}
@@ -355,9 +417,9 @@ func resolveRubyQualifiedMethod(
 			}
 		}
 	}
-	if clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, receiver, imports); ok {
+	for _, clsNode := range resolveRubyClassesForReceiver(rc, file, localClasses, scope, enclosingClass, receiver, imports) {
 		if cls, ok := rubyParsedClass(rc, file, localClasses, clsNode); ok {
-			if target, _ := resolveRubyMethod(rc, file, localClasses, cls, method, imports, make(map[string]bool)); !target.UID.IsZero() {
+			if target, _ := resolveRubyMethodWithPreference(rc, file, localClasses, cls, method, imports, make(map[string]bool), true); !target.UID.IsZero() {
 				return target
 			}
 		}
@@ -391,17 +453,35 @@ func resolveRubyDirectCall(rc *resolver.ResolutionContext, file *parser.ParsedFi
 }
 
 func rubyUniqueFunction(nodes []graph.Node) (graph.Node, bool) {
-	var target graph.Node
+	return rubyUniqueFunctionWithPreference(nodes, false)
+}
+
+func rubyUniqueFunctionWithPreference(nodes []graph.Node, preferSingleton bool) (graph.Node, bool) {
+	var all []graph.Node
+	var matched []graph.Node
 	for _, node := range nodes {
 		if node.Kind != graph.KindFunction {
 			continue
 		}
-		if !target.UID.IsZero() {
-			return graph.Node{}, false
+		all = append(all, node)
+		isSingleton := false
+		for _, d := range node.Decorators {
+			if d == "ruby:singleton" {
+				isSingleton = true
+				break
+			}
 		}
-		target = node
+		if isSingleton == preferSingleton {
+			matched = append(matched, node)
+		}
 	}
-	return target, !target.UID.IsZero()
+	if len(matched) == 1 {
+		return matched[0], true
+	}
+	if len(all) == 1 {
+		return all[0], true
+	}
+	return graph.Node{}, false
 }
 
 func rubyFunctionNode(file *parser.ParsedFile, fn parser.ParsedFunction) graph.Node {
@@ -434,6 +514,18 @@ func rubyCallerMethod(file *parser.ParsedFile, callerQName string) string {
 }
 
 func findRubyEnclosingClass(callerQName string, localClasses map[string]parser.ParsedClass, rc *resolver.ResolutionContext) parser.ParsedClass {
+	if callerQName != "" {
+		if cls, ok := localClasses[callerQName]; ok {
+			return cls
+		}
+		if rc != nil && rc.View != nil {
+			for _, node := range rc.View.GetByQName(callerQName) {
+				if isRubyClassKind(node.Kind) {
+					return parser.ParsedClass{Name: node.Name, QName: node.QName, Kind: node.Kind, Bases: node.Bases, Decorators: node.Decorators}
+				}
+			}
+		}
+	}
 	for current := callerQName; current != ""; {
 		separator := strings.LastIndex(current, "::")
 		if separator <= 0 {
@@ -446,12 +538,22 @@ func findRubyEnclosingClass(callerQName string, localClasses map[string]parser.P
 		if rc != nil && rc.View != nil {
 			for _, node := range rc.View.GetByQName(current) {
 				if isRubyClassKind(node.Kind) {
-					return parser.ParsedClass{Name: node.Name, QName: node.QName, Kind: node.Kind, Bases: node.Bases}
+					return parser.ParsedClass{Name: node.Name, QName: node.QName, Kind: node.Kind, Bases: node.Bases, Decorators: node.Decorators}
 				}
 			}
 		}
 	}
 	return parser.ParsedClass{}
+}
+
+func rubyExtendMixins(cls parser.ParsedClass) []string {
+	var mixins []string
+	for _, dec := range cls.Decorators {
+		if rest, ok := strings.CutPrefix(dec, "ruby:extend:"); ok && rest != "" {
+			mixins = append(mixins, rest)
+		}
+	}
+	return mixins
 }
 
 func resolveRubyMethod(
@@ -463,25 +565,57 @@ func resolveRubyMethod(
 	imports []resolver.ResolvedImport,
 	seen map[string]bool,
 ) (graph.Node, string) {
+	return resolveRubyMethodWithPreference(rc, file, localClasses, class, method, imports, seen, false)
+}
+
+func resolveRubyMethodWithPreference(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	class parser.ParsedClass,
+	method string,
+	imports []resolver.ResolvedImport,
+	seen map[string]bool,
+	preferSingleton bool,
+) (graph.Node, string) {
 	if class.QName == "" || method == "" || seen[class.QName] {
 		return graph.Node{}, ""
 	}
-	seen[class.QName] = true
-	if target, ok := rubyMethodOnClass(rc, file, class, method); ok {
-		return target, ""
+	siblings := rubyReopenedClasses(rc, file, localClasses, class)
+	for _, sib := range siblings {
+		seen[sib.QName] = true
+		if target, ok := rubyMethodOnClassWithPreference(rc, file, sib, method, preferSingleton); ok {
+			return target, ""
+		}
 	}
 	scope := rubyPackageScope(file)
-	for _, base := range class.Bases {
-		baseNode, _, ok := resolveRubyBase(rc, file, localClasses, scope, class, base, imports)
-		if !ok {
-			continue
+	for _, sib := range siblings {
+		// Walk extend mixins in reverse declaration order to match Ruby's singleton MRO.
+		exts := rubyExtendMixins(sib)
+		for i := len(exts) - 1; i >= 0; i-- {
+			ext := exts[i]
+			for _, extNode := range resolveRubyClassesForReceiver(rc, file, localClasses, scope, sib, ext, imports) {
+				extClass, ok := rubyParsedClass(rc, file, localClasses, extNode)
+				if !ok {
+					continue
+				}
+				if target, via := resolveRubyMethodWithPreference(rc, file, localClasses, extClass, method, imports, seen, false); !target.UID.IsZero() {
+					return target, extNode.Name + qualifiedVia(via)
+				}
+			}
 		}
-		baseClass, ok := rubyParsedClass(rc, file, localClasses, baseNode)
-		if !ok {
-			continue
-		}
-		if target, via := resolveRubyMethod(rc, file, localClasses, baseClass, method, imports, seen); !target.UID.IsZero() {
-			return target, baseNode.Name + qualifiedVia(via)
+		for _, base := range sib.Bases {
+			baseNode, _, ok := resolveRubyBase(rc, file, localClasses, scope, sib, base, imports)
+			if !ok {
+				continue
+			}
+			baseClass, ok := rubyParsedClass(rc, file, localClasses, baseNode)
+			if !ok {
+				continue
+			}
+			if target, via := resolveRubyMethodWithPreference(rc, file, localClasses, baseClass, method, imports, seen, preferSingleton); !target.UID.IsZero() {
+				return target, baseNode.Name + qualifiedVia(via)
+			}
 		}
 	}
 	return graph.Node{}, ""
@@ -499,18 +633,24 @@ func resolveRubySuperMethod(
 		return graph.Node{}, ""
 	}
 	scope := rubyPackageScope(file)
-	seen := map[string]bool{class.QName: true}
-	for _, base := range class.Bases {
-		baseNode, _, ok := resolveRubyBase(rc, file, localClasses, scope, class, base, imports)
-		if !ok {
-			continue
-		}
-		baseClass, ok := rubyParsedClass(rc, file, localClasses, baseNode)
-		if !ok {
-			continue
-		}
-		if target, via := resolveRubyMethod(rc, file, localClasses, baseClass, method, imports, seen); !target.UID.IsZero() {
-			return target, baseNode.Name + qualifiedVia(via)
+	siblings := rubyReopenedClasses(rc, file, localClasses, class)
+	seen := make(map[string]bool, len(siblings))
+	for _, sib := range siblings {
+		seen[sib.QName] = true
+	}
+	for _, sib := range siblings {
+		for _, base := range sib.Bases {
+			baseNode, _, ok := resolveRubyBase(rc, file, localClasses, scope, sib, base, imports)
+			if !ok {
+				continue
+			}
+			baseClass, ok := rubyParsedClass(rc, file, localClasses, baseNode)
+			if !ok {
+				continue
+			}
+			if target, via := resolveRubyMethod(rc, file, localClasses, baseClass, method, imports, seen); !target.UID.IsZero() {
+				return target, baseNode.Name + qualifiedVia(via)
+			}
 		}
 	}
 	return graph.Node{}, ""
@@ -523,21 +663,53 @@ func qualifiedVia(via string) string {
 	return "::" + via
 }
 
-func rubyMethodOnClass(rc *resolver.ResolutionContext, file *parser.ParsedFile, class parser.ParsedClass, method string) (graph.Node, bool) {
+func rubyMethodOnClassWithPreference(rc *resolver.ResolutionContext, file *parser.ParsedFile, class parser.ParsedClass, method string, preferSingleton bool) (graph.Node, bool) {
 	qname := class.QName + "::" + method
 	if rc != nil && rc.View != nil {
-		if target, ok := rubyUniqueFunction(rc.View.GetByQName(qname)); ok {
+		if target, ok := rubyUniqueFunctionWithPreference(rc.View.GetByQName(qname), preferSingleton); ok {
 			return target, true
 		}
 	}
 	if file != nil {
+		var matches []parser.ParsedFunction
 		for _, fn := range file.Functions {
 			if fn.QName == qname {
+				matches = append(matches, fn)
+			}
+		}
+		if len(matches) == 1 {
+			return rubyFunctionNode(file, matches[0]), true
+		}
+		for _, fn := range matches {
+			isSing := false
+			for _, d := range fn.Decorators {
+				if d == "ruby:singleton" {
+					isSing = true
+					break
+				}
+			}
+			if isSing == preferSingleton {
 				return rubyFunctionNode(file, fn), true
 			}
 		}
 	}
 	return graph.Node{}, false
+}
+
+func resolveRubyClassesForReceiverForInfer(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope string,
+	enclosingClass parser.ParsedClass,
+	receiver string,
+	imports []resolver.ResolvedImport,
+) (graph.Node, bool) {
+	matches := resolveRubyClassesForReceiver(rc, file, localClasses, scope, enclosingClass, receiver, imports)
+	if len(matches) == 0 {
+		return graph.Node{}, false
+	}
+	return matches[0], true
 }
 
 func rubyParsedClass(rc *resolver.ResolutionContext, file *parser.ParsedFile, localClasses map[string]parser.ParsedClass, node graph.Node) (parser.ParsedClass, bool) {
@@ -554,7 +726,7 @@ func rubyParsedClass(rc *resolver.ResolutionContext, file *parser.ParsedFile, lo
 		}
 	}
 	if node.Kind == graph.KindClass || node.Kind == graph.KindModule || node.Kind == graph.KindStruct || node.Kind == graph.KindInterface {
-		return parser.ParsedClass{Name: node.Name, QName: node.QName, Kind: node.Kind, Bases: node.Bases}, true
+		return parser.ParsedClass{Name: node.Name, QName: node.QName, Kind: node.Kind, Bases: node.Bases, Decorators: node.Decorators}, true
 	}
 	_ = file
 	return parser.ParsedClass{}, false
@@ -578,6 +750,21 @@ func resolveRubyBase(
 	baseName := base
 	if idx := strings.LastIndex(base, "::"); idx >= 0 {
 		baseName = base[idx+2:]
+	}
+
+	if !absolute {
+		if matches := resolveRubyClassesForReceiver(rc, file, localClasses, scope, owner, base, imports); len(matches) > 0 {
+			for _, m := range matches {
+				if m.QName != owner.QName && rubyNodeHasBody(rc, file, localClasses, m) {
+					return m, PackageScopePrefix(m.QName), true
+				}
+			}
+			for _, m := range matches {
+				if m.QName != owner.QName {
+					return m, PackageScopePrefix(m.QName), true
+				}
+			}
+		}
 	}
 
 	candidates := make([]string, 0, 5)
@@ -610,13 +797,13 @@ func resolveRubyBase(
 			continue
 		}
 		seen[qname] = true
-		if target, ok := rubyClassByQName(rc, file, localClasses, qname); ok {
+		if target, ok := rubyClassByQName(rc, file, localClasses, qname); ok && target.QName != owner.QName {
 			return target, PackageScopePrefix(target.QName), true
 		}
 	}
 
 	if rc != nil && rc.View != nil {
-		if target, ok := rubyUniqueClass(rc.View.GetByName(baseName)); ok {
+		if target, ok := rubyUniqueClass(rc.View.GetByName(baseName)); ok && target.QName != owner.QName {
 			return target, PackageScopePrefix(target.QName), true
 		}
 	}
@@ -717,18 +904,127 @@ func unresolvedRubyCall(file *parser.ParsedFile, callerUID graph.UID, call parse
 	}
 }
 
-func resolveRubyClassForReceiver(
+func rubyCanonicalConstPath(qname string) string {
+	parts := strings.Split(strings.Trim(qname, ":"), "::")
+	for i, part := range parts {
+		if part == "" || part == "<module>" || strings.Contains(part, "/") {
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(part)
+		if unicode.IsUpper(r) {
+			return strings.Join(parts[i:], "::")
+		}
+	}
+	return strings.Trim(qname, ":")
+}
+
+func rubyLexicalConstantCandidates(enclosingClass parser.ParsedClass, receiver string) []string {
+	if enclosingClass.QName == "" || receiver == "" {
+		return nil
+	}
+	canonicalOwner := rubyCanonicalConstPath(enclosingClass.QName)
+	parts := strings.Split(canonicalOwner, "::")
+	out := make([]string, 0, len(parts)+1)
+	for i := len(parts); i >= 1; i-- {
+		prefix := strings.Join(parts[:i], "::")
+		if prefix != "" {
+			out = append(out, prefix+"::"+receiver)
+		}
+	}
+	out = append(out, receiver)
+	return out
+}
+
+func rubyNodeHasBody(rc *resolver.ResolutionContext, file *parser.ParsedFile, localClasses map[string]parser.ParsedClass, node graph.Node) bool {
+	if len(node.Bases) > 0 || len(node.Decorators) > 0 {
+		return true
+	}
+	if file != nil && node.File == file.Path {
+		if cls, ok := localClasses[node.QName]; ok && (len(cls.Bases) > 0 || len(cls.Decorators) > 0) {
+			return true
+		}
+		prefix := node.QName + "::"
+		for _, fn := range file.Functions {
+			if strings.HasPrefix(fn.QName, prefix) && !strings.Contains(strings.TrimPrefix(fn.QName, prefix), "::") {
+				return true
+			}
+		}
+	}
+	if rc != nil {
+		if source := rc.LookupFile(node.File); source != nil {
+			prefix := node.QName + "::"
+			for _, fn := range source.Functions {
+				if strings.HasPrefix(fn.QName, prefix) && !strings.Contains(strings.TrimPrefix(fn.QName, prefix), "::") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func rubyReopenedClasses(
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
 	localClasses map[string]parser.ParsedClass,
-	scope, receiver string,
+	class parser.ParsedClass,
+) []parser.ParsedClass {
+	if class.QName == "" {
+		return nil
+	}
+	canonical := rubyCanonicalConstPath(class.QName)
+	last := class.Name
+	if last == "" {
+		last = canonical
+		if idx := strings.LastIndex(last, "::"); idx >= 0 {
+			last = last[idx+2:]
+		}
+	}
+	seen := map[string]bool{class.QName: true}
+	out := []parser.ParsedClass{class}
+	addIfSame := func(cls parser.ParsedClass) {
+		if cls.QName == "" || seen[cls.QName] {
+			return
+		}
+		if rubyCanonicalConstPath(cls.QName) != canonical {
+			return
+		}
+		seen[cls.QName] = true
+		out = append(out, cls)
+	}
+	for _, cls := range localClasses {
+		addIfSame(cls)
+	}
+	if rc != nil && rc.View != nil && last != "" {
+		for _, node := range rc.View.GetByName(last) {
+			if !isRubyClassKind(node.Kind) || seen[node.QName] {
+				continue
+			}
+			if rubyCanonicalConstPath(node.QName) != canonical {
+				continue
+			}
+			if cls, ok := rubyParsedClass(rc, file, localClasses, node); ok {
+				addIfSame(cls)
+			}
+		}
+	}
+	return out
+}
+
+func resolveRubyClassesForReceiver(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope string,
+	enclosingClass parser.ParsedClass,
+	receiver string,
 	imports []resolver.ResolvedImport,
-) (graph.Node, bool) {
+) []graph.Node {
 	receiver = strings.Trim(strings.TrimSpace(receiver), ":")
 	if receiver == "" {
-		return graph.Node{}, false
+		return nil
 	}
-	candidates := make([]string, 0, 4+len(imports))
+	candidates := make([]string, 0, 6+len(imports))
 	if scope != "" && !strings.HasPrefix(receiver, scope+"::") {
 		candidates = append(candidates, scope+"::"+receiver)
 	}
@@ -738,77 +1034,198 @@ func resolveRubyClassForReceiver(
 			candidates = append(candidates, imp.TargetPackage+"::"+receiver)
 		}
 	}
-	seen := make(map[string]bool, len(candidates))
+
+	seenQName := make(map[string]bool, 8)
+	var exact []graph.Node
+	addNode := func(dst *[]graph.Node, n graph.Node) {
+		if n.UID.IsZero() || seenQName[n.QName] {
+			return
+		}
+		seenQName[n.QName] = true
+		*dst = append(*dst, n)
+	}
+
 	for _, qname := range candidates {
-		if qname == "" || seen[qname] {
+		if qname == "" {
 			continue
 		}
-		seen[qname] = true
 		if target, ok := rubyClassByQName(rc, file, localClasses, qname); ok {
-			return target, true
+			addNode(&exact, target)
 		}
 	}
 
-	// Cross-file namespace alignment: match classes whose QName ends with "::" + receiver
-	// (e.g. file-path module scope "lib/sinatra/base::Sinatra::Base" for "Sinatra::Base").
+	// Collect canonical reopened fragments from the graph matching lexical prefixes
+	// or exact canonical path, keeping all files that reopen the same Ruby constant.
 	last := receiver
 	if idx := strings.LastIndex(receiver, "::"); idx >= 0 {
 		last = receiver[idx+2:]
 	}
-	suffix := "::" + receiver
+	var allNamed []graph.Node
 	if rc != nil && rc.View != nil {
-		var matches []graph.Node
-		for _, node := range rc.View.GetByName(last) {
-			if !isRubyClassKind(node.Kind) {
-				continue
-			}
-			if node.QName == receiver || strings.HasSuffix(node.QName, suffix) {
-				matches = append(matches, node)
-			}
-		}
-		if len(matches) == 1 {
-			return matches[0], true
-		}
-		// Disambiguate using imported files when multiple classes share the suffix.
-		if len(matches) > 1 && len(imports) > 0 {
-			importedFiles := make(map[string]bool, len(imports))
-			for _, imp := range imports {
-				if imp.TargetFile != "" {
-					importedFiles[imp.TargetFile] = true
+		allNamed = rc.View.GetByName(last)
+	}
+	for _, cls := range localClasses {
+		if cls.Name == last {
+			n := rubyClassNode(file, cls)
+			found := false
+			for _, existing := range allNamed {
+				if existing.QName == n.QName {
+					found = true
+					break
 				}
 			}
-			var impMatches []graph.Node
-			for _, m := range matches {
-				if importedFiles[m.File] {
-					impMatches = append(impMatches, m)
-				}
-			}
-			if len(impMatches) == 1 {
-				return impMatches[0], true
+			if !found {
+				allNamed = append(allNamed, n)
 			}
 		}
 	}
-	return graph.Node{}, false
+
+	lexCands := rubyLexicalConstantCandidates(enclosingClass, receiver)
+	if len(lexCands) == 0 {
+		lexCands = []string{receiver}
+	}
+	for _, lexCand := range lexCands {
+		var group []graph.Node
+		for _, node := range allNamed {
+			if !isRubyClassKind(node.Kind) {
+				continue
+			}
+			if rubyCanonicalConstPath(node.QName) == lexCand {
+				addNode(&group, node)
+			}
+		}
+		if len(group) > 0 {
+			group = append(exact, group...)
+			return rankRubyClassNodes(rc, file, localClasses, group, imports)
+		}
+	}
+	if len(exact) > 0 {
+		return rankRubyClassNodes(rc, file, localClasses, exact, imports)
+	}
+
+	// Suffix fallback for imported or uniquely named classes across packages.
+	suffix := "::" + receiver
+	var suffixMatches []graph.Node
+	canonicals := make(map[string]bool)
+	for _, node := range allNamed {
+		if !isRubyClassKind(node.Kind) {
+			continue
+		}
+		if node.QName == receiver || strings.HasSuffix(node.QName, suffix) {
+			suffixMatches = append(suffixMatches, node)
+			canonicals[rubyCanonicalConstPath(node.QName)] = true
+		}
+	}
+	if len(suffixMatches) > 0 && len(canonicals) == 1 {
+		return rankRubyClassNodes(rc, file, localClasses, suffixMatches, imports)
+	}
+	if len(suffixMatches) > 1 && len(imports) > 0 {
+		importedFiles := make(map[string]bool, len(imports))
+		for _, imp := range imports {
+			if imp.TargetFile != "" {
+				importedFiles[imp.TargetFile] = true
+			}
+		}
+		var impMatches []graph.Node
+		impCanonicals := make(map[string]bool)
+		for _, m := range suffixMatches {
+			if importedFiles[m.File] {
+				impMatches = append(impMatches, m)
+				impCanonicals[rubyCanonicalConstPath(m.QName)] = true
+			}
+		}
+		if len(impMatches) > 0 && len(impCanonicals) == 1 {
+			return rankRubyClassNodes(rc, file, localClasses, impMatches, imports)
+		}
+	}
+	return nil
+}
+
+func rankRubyClassNodes(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	nodes []graph.Node,
+	imports []resolver.ResolvedImport,
+) []graph.Node {
+	if len(nodes) <= 1 {
+		return nodes
+	}
+	seen := make(map[string]bool, len(nodes))
+	deduped := make([]graph.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if seen[n.QName] {
+			continue
+		}
+		seen[n.QName] = true
+		deduped = append(deduped, n)
+	}
+	importedFiles := make(map[string]bool, len(imports))
+	for _, imp := range imports {
+		if imp.TargetFile != "" {
+			importedFiles[imp.TargetFile] = true
+		}
+	}
+	score := func(n graph.Node) int {
+		s := 0
+		if rubyNodeHasBody(rc, file, localClasses, n) {
+			s += 4
+		}
+		if importedFiles[n.File] {
+			s += 2
+		}
+		if file != nil && n.File == file.Path {
+			s += 1
+		}
+		return s
+	}
+	// Stable selection by descending score.
+	for i := 1; i < len(deduped); i++ {
+		j := i
+		for j > 0 && score(deduped[j]) > score(deduped[j-1]) {
+			deduped[j], deduped[j-1] = deduped[j-1], deduped[j]
+			j--
+		}
+	}
+	return deduped
+}
+
+func resolveRubyClassForReceiver(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope, receiver string,
+	imports []resolver.ResolvedImport,
+) (graph.Node, bool) {
+	matches := resolveRubyClassesForReceiver(rc, file, localClasses, scope, parser.ParsedClass{}, receiver, imports)
+	if len(matches) == 0 {
+		return graph.Node{}, false
+	}
+	return matches[0], true
 }
 
 func resolveRubyConstructorCall(
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
 	localClasses map[string]parser.ParsedClass,
+	enclosingClass parser.ParsedClass,
 	scope, receiver string,
 	imports []resolver.ResolvedImport,
 ) (graph.Node, graph.ResolutionTier) {
-	clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, receiver, imports)
-	if !ok {
+	matches := resolveRubyClassesForReceiver(rc, file, localClasses, scope, enclosingClass, receiver, imports)
+	if len(matches) == 0 {
 		return graph.Node{}, resolver.TierUnresolved
 	}
-	cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
-	if ok {
+	for _, clsNode := range matches {
+		cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
+		if !ok {
+			continue
+		}
 		if initNode, _ := resolveRubyMethod(rc, file, localClasses, cls, "initialize", imports, make(map[string]bool)); !initNode.UID.IsZero() {
 			return initNode, resolver.TierQualifiedImport
 		}
 	}
-	return clsNode, resolver.TierQualifiedImport
+	return matches[0], resolver.TierQualifiedImport
 }
 
 func resolveRubyInstanceCall(
@@ -825,7 +1242,7 @@ func resolveRubyInstanceCall(
 	if strings.HasSuffix(receiver, ".new") {
 		classExpr := strings.TrimSuffix(receiver, ".new")
 		if isRubyConstantPath(classExpr) {
-			if clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, classExpr, imports); ok {
+			for _, clsNode := range resolveRubyClassesForReceiver(rc, file, localClasses, scope, enclosingClass, classExpr, imports) {
 				if cls, ok := rubyParsedClass(rc, file, localClasses, clsNode); ok {
 					if target, _ := resolveRubyMethod(rc, file, localClasses, cls, call.CalleeName, imports, make(map[string]bool)); !target.UID.IsZero() {
 						return target, resolver.TierReceiverType
@@ -857,22 +1274,20 @@ func resolveRubyInstanceCall(
 		return graph.Node{}, resolver.TierUnresolved
 	}
 
-	clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, recvType.Name, imports)
-	if !ok {
-		return graph.Node{}, resolver.TierUnresolved
+	for _, clsNode := range resolveRubyClassesForReceiver(rc, file, localClasses, scope, enclosingClass, recvType.Name, imports) {
+		cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
+		if !ok {
+			continue
+		}
+		target, _ := resolveRubyMethod(rc, file, localClasses, cls, call.CalleeName, imports, make(map[string]bool))
+		if !target.UID.IsZero() {
+			if recvType.Origin == resolver.OriginReturnType || (recvType.Origin == resolver.OriginAssignment && recvType.Confidence < 0.85) {
+				return target, resolver.TierTypeNarrowed
+			}
+			return target, resolver.TierReceiverType
+		}
 	}
-	cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
-	if !ok {
-		return graph.Node{}, resolver.TierUnresolved
-	}
-	target, _ := resolveRubyMethod(rc, file, localClasses, cls, call.CalleeName, imports, make(map[string]bool))
-	if target.UID.IsZero() {
-		return graph.Node{}, resolver.TierUnresolved
-	}
-	if recvType.Origin == resolver.OriginReturnType || (recvType.Origin == resolver.OriginAssignment && recvType.Confidence < 0.85) {
-		return target, resolver.TierTypeNarrowed
-	}
-	return target, resolver.TierReceiverType
+	return graph.Node{}, resolver.TierUnresolved
 }
 
 var rubyExternalConstants = map[string]bool{

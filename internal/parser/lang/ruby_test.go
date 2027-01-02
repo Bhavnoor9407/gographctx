@@ -262,3 +262,81 @@ func newTestRubyParser(t *testing.T) *RubyParser {
 	}
 	return rp
 }
+
+func TestRubyParserExtractsAttrsSettersSuperSubscriptsAndAnnotations(t *testing.T) {
+	rp := newTestRubyParser(t)
+	src := []byte(`module Faraday
+  class Env
+    attr_reader :url
+    attr_accessor :body
+    attr_writer :headers
+    alias size_alias body
+
+    #: (Env other) -> Env
+    def merge(other)
+      self.body = +''
+      v = self[:body]
+      self[:body] = v
+      super
+      url
+      items.each do |item|
+        item
+        helper
+      end
+      other_local = 1
+      other_local
+    end
+
+    def initialize(x)
+      super(x)
+    end
+  end
+end
+`)
+	pf, err := rp.Parse(context.Background(), "lib/faraday/env.rb", src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	fnByName := make(map[string]parser.ParsedFunction, len(pf.Functions))
+	for _, fn := range pf.Functions {
+		fnByName[fn.Name] = fn
+	}
+	for _, name := range []string{"url", "body", "body=", "headers=", "size_alias"} {
+		if _, ok := fnByName[name]; !ok {
+			t.Errorf("missing synthetic Ruby method %q in %+v", name, pf.Functions)
+		}
+	}
+	mergeFn := fnByName["merge"]
+	if mergeFn.ReturnType != "Env" || len(mergeFn.Params) != 1 || mergeFn.Params[0].Type != "Env" {
+		t.Errorf("RBS inline comment types mismatch: %+v", mergeFn)
+	}
+
+	hasCall := func(caller, receiver, callee string) bool {
+		for _, c := range pf.Calls {
+			if c.CallerQName == caller && c.ReceiverName == receiver && c.CalleeName == callee {
+				return true
+			}
+		}
+		return false
+	}
+	mergeQ := "lib/faraday::Faraday::Env::merge"
+	initQ := "lib/faraday::Faraday::Env::initialize"
+	if !hasCall(mergeQ, "self", "body=") {
+		t.Errorf("expected setter call body= in %+v", pf.Calls)
+	}
+	if hasCall(mergeQ, "self", "body") {
+		t.Errorf("unexpected getter call body on assignment LHS in %+v", pf.Calls)
+	}
+	if !hasCall(mergeQ, "self", "[]") || !hasCall(mergeQ, "self", "[]=") {
+		t.Errorf("expected [] and []= element calls in %+v", pf.Calls)
+	}
+	if !hasCall(mergeQ, "super", "merge") || !hasCall(initQ, "super", "initialize") {
+		t.Errorf("expected super calls in %+v", pf.Calls)
+	}
+	if !hasCall(mergeQ, "", "url") || !hasCall(mergeQ, "", "helper") {
+		t.Errorf("expected bare identifier candidate calls url and helper in %+v", pf.Calls)
+	}
+	if hasCall(mergeQ, "", "item") || hasCall(mergeQ, "", "other_local") {
+		t.Errorf("shadowed block param or local var emitted as bare call in %+v", pf.Calls)
+	}
+}
