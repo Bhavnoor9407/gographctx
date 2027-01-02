@@ -74,7 +74,7 @@ release:
   header: |
     ## GoGraphCtx {{.Tag}}
 
-    Single-binary, zero-dependency code graph indexer & confidence-aware MCP server (`Go`, `Python`, `TypeScript/TSX`, `JavaScript/JSX`, `Rust`, `Java`).
+    Single-binary, zero-dependency code graph indexer & confidence-aware MCP server (`Go`, `Python`, `TypeScript/TSX`, `JavaScript/JSX`, `Rust`, `Java`, `C#`, `Ruby`).
 
     ### Quick Install (No Go Required)
     **macOS / Linux:**
