@@ -116,6 +116,12 @@ impl Greeter {
 `,
 		},
 		{
+			lang:     LangCSharp,
+			filePath: "src/Greeter.cs",
+			rootType: "compilation_unit",
+			source:   `namespace Demo { public class Greeter { public string Hello(string name) => "Hello " + name; } }`,
+		},
+		{
 			lang:     LangJava,
 			filePath: "src/Greeter.java",
 			rootType: "program",
@@ -172,7 +178,7 @@ public class Greeter {
 }
 
 func TestLanguageAndExtensionDiscovery(t *testing.T) {
-	wantLangs := []string{LangGo, LangJava, LangJavaScript, LangPython, LangRust, LangTSX, LangTypeScript}
+	wantLangs := []string{LangCSharp, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangTSX, LangTypeScript}
 	if got := SupportedLanguages(); !slices.Equal(got, wantLangs) {
 		t.Fatalf("SupportedLanguages() = %v, want %v", got, wantLangs)
 	}
@@ -190,7 +196,9 @@ func TestLanguageAndExtensionDiscovery(t *testing.T) {
 		"index.cjs":        LangJavaScript,
 		"index.jsx":        LangJavaScript,
 		"lib.rs":           LangRust,
+		"Greeter.CS":       LangCSharp,
 		"Application.JAVA": LangJava,
+		"lib.rb":           LangRuby,
 	}
 	for path, want := range cases {
 		got, ok := DetectLanguage(path)
@@ -216,6 +224,34 @@ func TestLanguageAndExtensionDiscovery(t *testing.T) {
 	}
 	if len(SupportedExtensions()) < 10 {
 		t.Fatalf("unexpected SupportedExtensions count: %v", SupportedExtensions())
+	}
+}
+
+func TestRubyDetectionAndParsing(t *testing.T) {
+	const path = "lib/greeting.rb"
+	if got, ok := DetectLanguage(path); !ok || got != LangRuby {
+		t.Fatalf("DetectLanguage(%q) = (%q, %v), want (%q, true)", path, got, ok, LangRuby)
+	}
+	if !SupportsFile(path) || !SupportsLanguage(LangRuby) {
+		t.Fatalf("expected Ruby file and language to be supported")
+	}
+
+	mgr, err := NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	pt, err := mgr.ParseFile(path, []byte("class Greeter\n  def hello(name)\n    \"Hello, #{name}!\"\n  end\nend\n"))
+	if err != nil {
+		t.Fatalf("ParseFile(%q) failed: %v", path, err)
+	}
+	defer pt.Release()
+	if pt.Language != LangRuby || pt.RootNode() == nil || pt.HasError() {
+		t.Fatalf("expected valid Ruby syntax tree, got language=%q root=%v hasError=%v", pt.Language, pt.RootNode(), pt.HasError())
+	}
+	if pt.NodeText(pt.RootNode()) == "" {
+		t.Fatal("NodeText(root) returned empty string")
 	}
 }
 
@@ -274,7 +310,7 @@ func TestManagerSyntaxErrorsEmptyAndQueries(t *testing.T) {
 	if _, err := mgr.CompileQuery(LangGo, "(nonexistent_node_xyz) @x"); err == nil {
 		t.Fatal("expected error compiling invalid query node type")
 	}
-	if _, err := mgr.CompileQuery("ruby", "(identifier) @id"); !errors.Is(err, ErrUnsupportedLanguage) {
+	if _, err := mgr.CompileQuery("cobol", "(identifier) @id"); !errors.Is(err, ErrUnsupportedLanguage) {
 		t.Fatalf("CompileQuery unsupported lang err = %v, want ErrUnsupportedLanguage", err)
 	}
 	if langPtr, err := mgr.Language("golang"); err != nil || langPtr == nil {

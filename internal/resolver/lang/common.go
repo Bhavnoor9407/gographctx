@@ -48,25 +48,56 @@ func ResolveCallerUIDForFile(rc *resolver.ResolutionContext, file *parser.Parsed
 			return nodes[0].UID
 		}
 		if len(nodes) > 1 {
-			// Match sibling functions (such as multiple Go init() functions) by closest span.
-			var best graph.Node
-			bestDist := uint32(0xffffffff)
-			for _, n := range nodes {
-				if line >= n.StartLine && (n.EndLine == 0 || line <= n.EndLine) {
-					return n.UID
+			pickBySpan := func(cands []graph.Node) graph.Node {
+				var best graph.Node
+				bestSpan := uint32(0xffffffff)
+				bestDist := uint32(0xffffffff)
+				inSpan := false
+				for _, n := range cands {
+					if line >= n.StartLine && (n.EndLine == 0 || line <= n.EndLine) {
+						span := uint32(0xffffffff)
+						if n.EndLine >= n.StartLine && n.EndLine > 0 {
+							span = n.EndLine - n.StartLine
+						}
+						if !inSpan || span < bestSpan {
+							inSpan = true
+							bestSpan = span
+							best = n
+						}
+						continue
+					}
+					if inSpan {
+						continue
+					}
+					var dist uint32
+					if line >= n.StartLine {
+						dist = line - n.StartLine
+					} else {
+						dist = n.StartLine - line
+					}
+					if dist < bestDist {
+						bestDist = dist
+						best = n
+					}
 				}
-				var dist uint32
-				if line >= n.StartLine {
-					dist = line - n.StartLine
-				} else {
-					dist = n.StartLine - line
+				return best
+			}
+			// Prefer nodes declared in the caller's own file (partial classes / split files)
+			// before falling back across files.
+			if file != nil && file.Path != "" {
+				var sameFile []graph.Node
+				for _, n := range nodes {
+					if n.File == file.Path {
+						sameFile = append(sameFile, n)
+					}
 				}
-				if dist < bestDist {
-					bestDist = dist
-					best = n
+				if len(sameFile) > 0 {
+					if best := pickBySpan(sameFile); !best.UID.IsZero() {
+						return best.UID
+					}
 				}
 			}
-			if !best.UID.IsZero() {
+			if best := pickBySpan(nodes); !best.UID.IsZero() {
 				return best.UID
 			}
 		}
@@ -1332,6 +1363,9 @@ func lookupCrossFileFieldType(rc *resolver.ResolutionContext, cur resolver.TypeI
 					if info, ok := lookupPythonCrossFileSelfAttr(rc, pf, n.QName, fieldName); ok {
 						return info, true
 					}
+					if info, ok := lookupPythonPropertyType(rc, pf, n.QName, fieldName); ok {
+						return info, true
+					}
 				}
 			}
 		}
@@ -1486,6 +1520,7 @@ func AddParsedFileToGraph(g *graph.Graph, pf *parser.ParsedFile) error {
 			EndLine:    ta.EndLine,
 			Language:   pf.Language,
 			Type:       ta.UnderlyingType,
+			IsAlias:    ta.IsAlias,
 			Exported:   ta.Exported,
 			Docstring:  ta.Docstring,
 		})
@@ -1816,6 +1851,8 @@ func ResolveFileReferences(
 				StartLine: ta.StartLine,
 				EndLine:   ta.EndLine,
 				Language:  file.Language,
+				Type:      ta.UnderlyingType,
+				IsAlias:   ta.IsAlias,
 			})
 			return n, resolver.TierLocal, "local type alias: " + n.QName, true
 		}
@@ -2009,8 +2046,12 @@ func ResolveFileReferences(
 			}
 
 		case "field_read", "field_write":
+			receiver := ref.ReceiverName
+			if ref.BindingKey != "" {
+				receiver = ref.BindingKey
+			}
 			enclosingCls := FindEnclosingClass(ref.EnclosingQName, localClassByQName, rc)
-			if recvType, ok := LookupScopedReceiverType(rc, ref.EnclosingQName, enclosingCls.QName, ref.ReceiverName, types, localClassByQName); ok {
+			if recvType, ok := LookupScopedReceiverType(rc, ref.EnclosingQName, enclosingCls.QName, receiver, types, localClassByQName); ok {
 				pkgHint := recvType.Package
 				if pkgHint == "" || pkgHint == file.Package {
 					pkgHint = fileScope
@@ -2026,7 +2067,7 @@ func ResolveFileReferences(
 				}
 			}
 			// Check imported package member (`pkg.Var` or `pkg.FuncVal`) or static enum/type member (`Type.Member`).
-			if !matched && ref.ReceiverName != "" {
+			if !matched && ref.ReceiverName != "" && ref.BindingKey == "" {
 				if imp, hasImp := impByAlias[ref.ReceiverName]; hasImp {
 					if !imp.IsExternal {
 						if n, found := lookupNodeInViewByPkgOrFile(imp, ref.Name, isMemberKind); found {

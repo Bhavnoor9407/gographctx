@@ -84,6 +84,17 @@ jobs:
             --out-dir dist/mcpb
           gh release upload "$TAG" dist/mcpb/*.mcpb --clobber
 
+      - name: Generate & Attach Homebrew Formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          python3 scripts/build_homebrew_formula.py \
+            --version "$TAG" \
+            --checksums dist/checksums.txt \
+            --out dist/gographctx.rb
+          gh release upload "$TAG" dist/gographctx.rb --clobber
+
       - name: Attest Release Checksums & Archives
         uses: actions/attest-build-provenance@v2
         with:
@@ -102,3 +113,26 @@ jobs:
     uses: ./.github/workflows/mcp-registry.yml
     with:
       tag: ${{ github.event.inputs.tag || github.ref_name }}
+
+  publish-npm:
+    name: Publish to npm & GitHub Packages
+    needs: goreleaser
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/npm.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}
+    secrets: inherit
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: goreleaser
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/pypi.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}
+    secrets: inherit

@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/odvcencio/gotreesitter"
+	csharpgrammar "github.com/odvcencio/gotreesitter/grammars/c_sharp"
 	golanggrammar "github.com/odvcencio/gotreesitter/grammars/go"
 	javagrammar "github.com/odvcencio/gotreesitter/grammars/java"
 	jsgrammar "github.com/odvcencio/gotreesitter/grammars/javascript"
 	pythongrammar "github.com/odvcencio/gotreesitter/grammars/python"
+	rubygrammar "github.com/odvcencio/gotreesitter/grammars/ruby"
 	rustgrammar "github.com/odvcencio/gotreesitter/grammars/rust"
 	tsxgrammar "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsgrammar "github.com/odvcencio/gotreesitter/grammars/typescript"
@@ -25,6 +27,7 @@ import (
 
 // Canonical language identifiers supported by the compiled-in tree-sitter grammars.
 const (
+	LangCSharp     = "csharp"
 	LangGo         = "go"
 	LangPython     = "python"
 	LangTypeScript = "typescript"
@@ -32,6 +35,7 @@ const (
 	LangJavaScript = "javascript"
 	LangRust       = "rust"
 	LangJava       = "java"
+	LangRuby       = "ruby"
 )
 
 var (
@@ -85,9 +89,19 @@ var builtinSpecs = []languageSpec{
 		load:       rustgrammar.Language,
 	},
 	{
+		name:       LangCSharp,
+		extensions: []string{".cs"},
+		load:       csharpgrammar.Language,
+	},
+	{
 		name:       LangJava,
 		extensions: []string{".java"},
 		load:       javagrammar.Language,
+	},
+	{
+		name:       LangRuby,
+		extensions: []string{".rb"},
+		load:       rubygrammar.Language,
 	},
 }
 
@@ -216,10 +230,10 @@ func (pt *ParsedTree) Release() {
 type Manager struct {
 	mu      sync.RWMutex
 	closed  bool
-	entries map[string]*langEntry
+	entries map[string]func() (*langEntry, error)
 }
 
-// NewManager initializes compiled-in grammars and parser pools for all supported languages.
+// NewManager loads each grammar and parser pool once, on first use.
 func NewManager(opts ...Option) (*Manager, error) {
 	var cfg managerConfig
 	for _, opt := range opts {
@@ -243,17 +257,19 @@ func NewManager(opts ...Option) (*Manager, error) {
 		poolOpts = append(poolOpts, gotreesitter.WithParserPoolMemoryBudgetBytes(cfg.memoryBudgetBytes))
 	}
 
-	entries := make(map[string]*langEntry, len(builtinSpecs))
+	entries := make(map[string]func() (*langEntry, error), len(builtinSpecs))
 	for _, spec := range builtinSpecs {
-		lang := spec.load()
-		if lang == nil {
-			return nil, fmt.Errorf("treesitter: compiled grammar for %q returned nil", spec.name)
-		}
-		entries[spec.name] = &langEntry{
-			name:    spec.name,
-			grammar: lang,
-			pool:    gotreesitter.NewParserPool(lang, poolOpts...),
-		}
+		entries[spec.name] = sync.OnceValues(func() (*langEntry, error) {
+			lang := spec.load()
+			if lang == nil {
+				return nil, fmt.Errorf("treesitter: compiled grammar for %q returned nil", spec.name)
+			}
+			return &langEntry{
+				name:    spec.name,
+				grammar: lang,
+				pool:    gotreesitter.NewParserPool(lang, poolOpts...),
+			}, nil
+		})
 	}
 
 	return &Manager{
@@ -287,11 +303,12 @@ func (m *Manager) lookupEntry(lang string) (*langEntry, string, error) {
 	if m.closed {
 		return nil, "", ErrManagerClosed
 	}
-	entry, ok := m.entries[norm]
+	load, ok := m.entries[norm]
 	if !ok {
 		return nil, "", fmt.Errorf("%w: %q", ErrUnsupportedLanguage, lang)
 	}
-	return entry, norm, nil
+	entry, err := load()
+	return entry, norm, err
 }
 
 func normalizeLanguage(lang string) string {

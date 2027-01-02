@@ -17,6 +17,30 @@
   go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
   ```
 
+### Nix flakes
+
+With Nix installed and the `nix-command` and `flakes` features enabled, build
+or run the CLI from a checkout containing `flake.nix`:
+
+```bash
+nix build .#gographctx
+./result/bin/gographctx version
+nix run . -- --help
+```
+
+To install it without a checkout, use a release tag that includes the flake:
+`nix profile add github:roshankumar0036singh/gographctx/<tag>` (replace
+`<tag>` with the actual release tag). Pinning a tag or commit together with
+the committed `flake.lock` pins the source and Nixpkgs revision. The fixed
+`vendorHash` checks the downloaded Go dependency tree; the Nix package builds
+from source rather than downloading a prebuilt release archive. For prebuilt
+archives, use the release's `checksums.txt` instead.
+
+The package uses the same pure-Go CLI path and version metadata as the release.
+When Go dependencies change, recalculate the vendor hash with a Nix build and
+commit the updated hash; when updating Nixpkgs, commit the new lock file.
+Do not edit a lock hash by hand.
+
 ---
 
 ## CLI Commands
@@ -31,11 +55,44 @@ gographctx <command> [flags] [args]
 | `gographctx serve [path] [--http addr]` | Load (or build) the index and start the MCP JSON-RPC server over stdio or Streamable HTTP/SSE (`--http 127.0.0.1:8765`) |
 | `gographctx watch [path] [--http addr]` | Watch filesystem changes incrementally while serving MCP over stdio, HTTP/SSE, or `--no-mcp` headless |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
-| `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
+| `gographctx stats <path> [--audit]` | Read graph stats directly from `.ggctx/index.ggctx`; optionally show resolution diagnostics |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 | `gographctx completion <shell>` | Generate shell tab-completion scripts |
+
+When using `serve --http` or `watch --http`, set `--auth-token <token>` or
+`GGCTX_HTTP_TOKEN` to require an `Authorization: Bearer <token>` header. HTTP
+binds to loopback by default; non-loopback addresses are refused unless a token
+is configured or `--allow-insecure-remote` is explicitly supplied.
+
+### Draw one hop of callers
+
+Which `GetCallers` method reaches `getCallersLocked`? Try this from the
+GoGraphCtx checkout with `gographctx` on your PATH. The two callers have
+the same short name. The [optional SVG example](examples/callers.mjs)
+keeps their UIDs separate and shows the receiver and first call site.
+
+The example uses Node.js 20+ and a local renderer. Install it with
+`go install github.com/NexusFox88/iso-topology/cmd/isotopo@v0.36.0`
+and make sure `isotopo` is on PATH. The commands below install the
+JavaScript SDK in a temporary directory and render the query locally.
+
+```sh
+out=$(mktemp -d)
+gographctx query get_callers --path . --format json --quiet \
+  --args '{"symbol":"getCallersLocked","limit":3}' > "$out/callers.json"
+cp docs/examples/callers.mjs "$out/"
+cd "$out"
+npm install --prefix . --ignore-scripts --save-exact @nexusfox88/iso-topology-sdk@0.1.0
+node callers.mjs callers.json > callers.svg
+node callers.mjs callers.json iso > callers-iso.svg
+```
+
+Solid arrows show `CALLS`. Dashed arrows show `LIKELY_CALLS`. To exclude
+inferences, add `"include_likely":false` to the query arguments. The example
+draws one to three callers, marks truncated results and rejects self-calls
+and parallel edges. Keep the JSON for the full list of returned call sites.
 
 ### Shell completion
 
@@ -51,6 +108,10 @@ Run the appropriate command in your shell profile to enable completion in new se
 
 ### Query Flags
 In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>` (mapped to `max_paths` for `trace_path` and `max_lines` for `get_symbol_source`), `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
+
+### Resolution audit
+
+`gographctx stats <path> --audit [--format json]` reports distinct certain/likely call edges, separate unresolved/ambiguous/external call-site counts, and the ten most frequent unresolved/ambiguous reasons and expressions (excluding external sites, ordered by descending count then pattern). Missing reasons are marked `(no recorded reason)`; expressions fall back to the recorded lookup key if absent. JSON output adds an `audit` object; without `--audit`, stats output is unchanged. The existing index is read without re-indexing.
 
 ### Portable index bundles
 
@@ -104,7 +165,7 @@ Configuration precedence: **Defaults → `<repo>/.ggctxrc` (or `--config`) → `
   "follow_symlinks": false,
   "max_call_chain_depth": 10,
   "max_search_results": 100,
-  "languages": ["go", "python", "typescript", "javascript", "rust", "java"]
+  "languages": ["go", "python", "typescript", "javascript", "rust", "java", "csharp"]
 }
 ```
 
@@ -119,25 +180,28 @@ Uses gitignore-compatible syntax (`#` comments, `!` negation, `/` anchoring, `**
 
 ## IDE & Coding Agent MCP Setup
 
+Every config below starts `gographctx` as a stdio MCP server:
+
+- `gographctx serve <repo>` loads or builds the index and serves MCP from it.
+- `gographctx watch <repo>` serves MCP the same way and re-indexes changed files while you edit.
+
+Before you paste a path:
+
+- **The binary must be on `PATH`.** Run `gographctx version` in a terminal. If that fails, put the absolute path to the binary in `"command"` instead (`C:\\Users\\you\\bin\\gographctx.exe` on Windows).
+- **Cursor and Claude Desktop need an absolute path to the repository.** `${workspaceFolder}` is a VS Code variable.
+- **Windows paths in JSON:** escape each backslash (`C:\\src\\my-repo`) or write forward slashes (`C:/src/my-repo`).
+- **WSL:** in a VS Code WSL Remote window the MCP server starts inside WSL. Use the Linux repository path (`/home/you/my-repo`), not the Windows path.
+
 ### Claude Code
 ```bash
 claude mcp add gographctx -- gographctx serve /path/to/your/repo
 ```
 *(Use `gographctx watch /path/to/your/repo` instead if you want live incremental re-indexing while editing.)*
 
-### Cursor / Windsurf / Claude Desktop / Cline (`mcpServers`)
-```json
-{
-  "mcpServers": {
-    "gographctx": {
-      "command": "gographctx",
-      "args": ["watch", "/absolute/path/to/your/repo"]
-    }
-  }
-}
-```
-
 ### VS Code Copilot MCP (`.vscode/mcp.json`)
+
+Save this file in the repository root. It starts the server from the workspace folder when Copilot Chat (Agent mode) first uses it.
+
 ```json
 {
   "servers": {
@@ -149,3 +213,59 @@ claude mcp add gographctx -- gographctx serve /path/to/your/repo
   }
 }
 ```
+
+`${workspaceFolder}` expands to the repository root in a single-folder workspace. In a multi-root workspace, or when the repository is a subfolder, replace it with an absolute path. If `gographctx` is not on `PATH`, replace `"command"` with the absolute path to the binary.
+
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+
+Use `.cursor/mcp.json` in the repository for a project-scoped server, or `~/.cursor/mcp.json` for all projects.
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "gographctx",
+      "args": ["watch", "/absolute/path/to/your/repo"]
+    }
+  }
+}
+```
+
+Use `"serve"` instead of `"watch"` if you do not want the server to re-index files as you edit. On Windows, escape the backslashes in the path, or use forward slashes:
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "C:\\Users\\you\\bin\\gographctx.exe",
+      "args": ["watch", "C:\\src\\my-repo"]
+    }
+  }
+}
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+
+Add the server to:
+
+| Platform | Config file |
+|---|---|
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "gographctx",
+      "args": ["watch", "/absolute/path/to/your/repo"]
+    }
+  }
+}
+```
+
+Save the file and restart Claude Desktop. Put the absolute path to the repository in `"args"` (and to the binary in `"command"` if it is not on `PATH`). If you edit files outside GoGraphCtx, `"watch"` keeps the index current; `"serve"` uses the index as it is.
+
+### Windsurf and Cline
+
+Use the same `mcpServers` block as the Cursor example in that editor's MCP settings file.

@@ -131,7 +131,13 @@ func DefaultParserRegistry(mgr *treesitter.Manager) (*parser.Registry, error) {
 	if _, err := parserlang.RegisterRust(reg, mgr); err != nil {
 		return nil, err
 	}
+	if _, err := parserlang.RegisterCSharp(reg, mgr); err != nil {
+		return nil, err
+	}
 	if _, err := parserlang.RegisterJava(reg, mgr); err != nil {
+		return nil, err
+	}
+	if _, err := parserlang.RegisterRuby(reg, mgr); err != nil {
 		return nil, err
 	}
 	return reg, nil
@@ -148,6 +154,8 @@ func DefaultResolverRegistry() (*resolver.Registry, error) {
 		resolverlang.NewJavaScriptResolver(),
 		resolverlang.NewRustResolver(),
 		resolverlang.NewJavaResolver(),
+		resolverlang.NewCSharpResolver(),
+		resolverlang.NewRubyResolver(),
 	} {
 		if err := reg.Register(lr); err != nil {
 			return nil, err
@@ -249,6 +257,9 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 				}
 			} else if store != nil {
 				_ = store.Close()
+			}
+			if errors.Is(loadErr, storage.ErrVersionMismatch) {
+				return nil, loadErr
 			}
 		}
 		timings.Load = time.Since(loadStart)
@@ -402,6 +413,17 @@ func indexFullBatch(
 	batch.NameIndex = nil
 	if err != nil {
 		return nil, nil, err
+	}
+	// Release heavy transient resolver-only slices now that resolution is complete.
+	for _, pf := range batch.Files {
+		if pf == nil {
+			continue
+		}
+		pf.Imports = nil
+		pf.Calls = nil
+		pf.LocalVars = nil
+		pf.References = nil
+		pf.ParseErrors = nil
 	}
 	if len(files) >= 250 {
 		runtime.GC()
@@ -733,6 +755,7 @@ func synthesizeIndexInputsFromView(v *graph.ReadView, reParsed []*parser.ParsedF
 					Name:           n.Name,
 					QName:          n.QName,
 					UnderlyingType: n.Type,
+					IsAlias:        n.IsAlias,
 					StartLine:      n.StartLine,
 					Exported:       n.Exported,
 				})
